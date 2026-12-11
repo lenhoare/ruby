@@ -238,6 +238,7 @@ struct Forward::Impl {
             if (gather && num == Numerics::Llama) {
                 qs.list = qsa_list;
                 qs.ucnt = qsa_ucnt;
+                qs.lcap = k::qsa_list_cap(qs.top, qs.stride);
             }
             k::qsa_select_rows(kri, qi, qsa_KR[il], qsa_KP[il], f(L.idx_k_norm), f(L.idx_q_norm), d_qpos, 1, Hi, Di,
                                hp.rope_dims, hp.rope_base, hp.eps, A.f(Di), (int*) A.raw(4), qsa_score, qs, 0);

@@ -116,12 +116,13 @@ void round_f16(const float* x, float* y, int64_t n, cudaStream_t s);
 struct QsaSel {
     const uint8_t* sel = nullptr;   // [R][stride] 1 = pool kept (rows with nv > top)
     int stride = 0, kpool = 0, top = 0;
-    // gather mode (the engine): qsa_select_rows also lists, in order, the pools any row attends to (list, *ucnt of
-    // them; at most qsa_list_cap); attention then reads only those cells
+    // gather mode: qsa_select_rows also lists, per row and in order, the pools the row attends to (list + r * lcap,
+    // ucnt[r] of them); attention then reads only those cells
     int* list = nullptr;
     int* ucnt = nullptr;
+    int lcap = 0;
 };
-inline int qsa_list_cap(int R, int top, int stride) { return std::min(stride, R * (top + 1)) + 8; }
+inline int qsa_list_cap(int top, int stride) { return std::min(stride, top + 1) + 8; }   // pools per row
 // R window rows at positions pos[r]: store the raw keys kraw [R][D] into kraw_cache [pos][D]; for each row that
 // completes a pool, its pooled key into pool_cache [pool][D]; the queries q [R][Hi][D] normed and rotated in place;
 // the scores of the visible pools and the selection (rows with nv <= top: nothing, every pool is kept).

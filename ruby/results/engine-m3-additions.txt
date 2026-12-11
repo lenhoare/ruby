@@ -259,3 +259,25 @@ the tool-call reply (230 of 258 cached).
 Decode through the server: 1500-token greedy reply 159-162 tok/s. Regression after M4b: lockstep 0 differ; fixed stream
 dcfd986540942712 16.03-16.08 / 5a5adeeeac5c6ff1 15.97-15.98 ms/window; ruby-session PASS.
 KV off the device when a request diverges: 108 MiB / 29 ms at 2.2k tokens (~50 KiB a token).
+
+==== M5.0 / M5.1 (2026-12-11)
+M5.0 decode at 2k (nsys + ncu, while mode): window 21.7 ms, 3.51 GB DRAM/window = 9.8 ms at 360 GB/s (45%).
+  mmvq 284 GB/s (79%), mmvk 221 (62%), mmvq_narrow 221 (62%), mmvw 221 (61%); attn V.p 38 GB/s (10%), scores 50%;
+  ~1.9 ms launch-bound small kernels (router 0.55, qsa score/select 0.73, norms/hc 0.8).
+M5.0 prefill (3-token passes): 15.1 ms/pass graph (191 tok/s at 2k); eager split mmvk 4.0, mmvq 3.7, narrow 1.7, GDN 1.0,
+  CPU-expert waits 1.6 ms/pass; no PCIe streaming (non-resident experts run on the CPU).
+M5.0 quality baseline (Forward, masked dense QSA), rule 3 per stream and pooled (tools/pool_kl.py, 1539 positions):
+  code PASS, doc PASS, story FAIL on p99 alone (513 positions), pooled PASS:
+  llama.cpp 1.9867e-02 / p99 2.8285e-01; ruby 1.9123e-02 / 2.6305e-01; nudges 1.9072-2.1894e-02 / 2.6594-3.6023e-01.
+M5.1 fp16 KV (engine): fixed streams bit-identical (dcfd986540942712, 5a5adeeeac5c6ff1 before the ruby-engine ctx fix).
+M5.1 QSA gather (per-row pool lists; Forward Llama numerics the same; RUBY_QSA_GATHER=0 the masked dense path):
+  lockstep qsa-long 2953 positions 0 differ (gather), 2951 0 differ (dense); doc study with gather: rule 3 PASS
+  (ruby 5.6397e-03 / p99 6.9249e-02 vs llama.cpp 6.8603e-03 / 9.9849e-02); pooled with code+story: PASS
+  (ruby 1.8887e-02 / 2.6305e-01).
+  ms/window (long-code, KV reserved), gather 0 -> 1: 2k 18.50 -> 18.49; 16k 36.69 -> 20.03; 32k 62.31 -> 21.80;
+  64k 110.39 -> 25.61 (98.3 tok/s).
+ruby-engine fix: the model's VRAM budget now reserves the run's KV cache (mo.ctx; before, long contexts paged the
+  KV to host memory under WDDM). New fixed-stream hashes: static 1c0369af222d1a95.
+Sizing (code stream, --ctx reserve): arena 7.20 / 6.30 / 5.40 / 3.59 GiB at 0 / 32k / 64k / 128k
+  (6157 / 5339 / 4518 / 2879 trunk experts); routed resident 95.0 / 94.3 / 91.8 / 87.1%; 160 / 145 / 148 / 140 tok/s.
+  KV per token: fp32 50.25 KiB, fp16 28.25 KiB (22 K/V + 6.25 QSA indexer keys), Q8_0 17.94, Q8_0 + raw-key ring 12.94.

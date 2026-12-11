@@ -415,8 +415,9 @@ struct Engine::Impl {
             qs.sel = sel;
             static const bool gather = !std::getenv("RUBY_QSA_GATHER") || std::atoi(std::getenv("RUBY_QSA_GATHER")) != 0;
             if (gather) {   // attention over the listed pools' cells only
-                qs.list = A.i(k::qsa_list_cap(R, qs.top, qs.stride));
-                qs.ucnt = A.i(1);
+                qs.lcap = k::qsa_list_cap(qs.top, qs.stride);
+                qs.list = A.i((int64_t) R * qs.lcap);
+                qs.ucnt = A.i(R);
             }
             k::qsa_select_rows(kri, qi, KR[il], KP[il], f(L.idx_k_norm), f(L.idx_q_norm), posarr, R, Hi, Di, hp.rope_dims,
                                hp.rope_base, hp.eps, A.f((int64_t) R * Di), A.i(R), A.f((int64_t) R * qs.stride), qs, st);

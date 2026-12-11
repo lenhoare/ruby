@@ -867,24 +867,26 @@ __device__ __forceinline__ float kv_ld(const float* p) { return *p; }
 __device__ __forceinline__ float kv_ld(const __half* p) { return __half2float(*p); }
 // QSA gather mode: entry j of the pool list -> its cell; a row's entry count (rows still dense keep their T cells:
 // the list then holds every pool in order, entry = cell)
-__device__ __forceinline__ int qsa_cell(const QsaSel& qs, int j) {
-    return qs.list ? qs.list[j / qs.kpool] * qs.kpool + j % qs.kpool : j;
+__device__ __forceinline__ bool qsa_gathered(const QsaSel& qs, int T) { return qs.list && T / qs.kpool > qs.top; }
+__device__ __forceinline__ int qsa_cell(const QsaSel& qs, int r, int j) {
+    return qs.list ? qs.list[(int64_t) r * qs.lcap + j / qs.kpool] * qs.kpool + j % qs.kpool : j;
 }
-__device__ __forceinline__ int qsa_rows_n(const QsaSel& qs, int T) {
-    return (qs.list && T / qs.kpool > qs.top) ? *qs.ucnt * qs.kpool : T;
+__device__ __forceinline__ int qsa_rows_n(const QsaSel& qs, int r, int T) {
+    return qsa_gathered(qs, T) ? qs.ucnt[r] * qs.kpool : T;
 }
 template <int A, typename KT>
 __global__ void __launch_bounds__(256) k_attn_scores_g(const float* q, int64_t qs, const KT* K, const int* pos, int T0,
                                                        int H, int Hkv, int D, float scale, int flags, float* sc, int Tcap,
                                                        int R, QsaSel qsl) {
     const int kh = blockIdx.y, t0 = blockIdx.x * 32, G = H / Hkv, NQ = G * R;
-    int Tmx = T0, Nmx = qsa_rows_n(qsl, T0);   // cells written, entries
+    const int rb = qsl.list ? blockIdx.z * 8 * A / G : 0;   // gather mode: this block's row
+    int Tmx = T0, Nmx = qsa_rows_n(qsl, rb, T0);   // cells written, entries
     if (pos) {
         Tmx = 0;
         Nmx = 0;
         for (int r = 0; r < R; ++r) {
             Tmx = max(Tmx, pos[r] + 1);
-            Nmx = max(Nmx, qsa_rows_n(qsl, pos[r] + 1));
+            if (!qsl.list || r == rb) Nmx = max(Nmx, qsa_rows_n(qsl, r, pos[r] + 1));
         }
     }
     if (t0 >= Nmx) return;
@@ -907,7 +909,7 @@ __global__ void __launch_bounds__(256) k_attn_scores_g(const float* q, int64_t q
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const int j = t0 + (threadIdx.x >> 5) + 8 * e;
-        const int c = j < Nmx ? qsa_cell(qsl, j) : -1;
+        const int c = j < Nmx ? qsa_cell(qsl, rb, j) : -1;
         cell[e] = c < Tmx ? c : -1;
         kn[e] = cell[e] >= 0 ? kv_ld(&K[((int64_t) cell[e] * Hkv + kh) * D + dd_]) : 0.0f;
     }
@@ -936,7 +938,7 @@ __global__ void __launch_bounds__(256) k_attn_scores_g(const float* q, int64_t q
         const int qi = qb + w + 8 * a;
         if (qi >= NQ) continue;
         const int r = qi / G, hh = kh * G + qi % G;
-        const int T = qsa_rows_n(qsl, pos ? pos[r] + 1 : T0);
+        const int T = qsa_rows_n(qsl, r, pos ? pos[r] + 1 : T0);
         if (t < T) sc[((int64_t) r * H + hh) * Tcap + t] = acc[a] * scale;
     }
 }
@@ -949,17 +951,17 @@ __global__ void __launch_bounds__(256) k_attn_softmax(float* sc, int Tcap, const
     float* s = sc + ((int64_t) r * H + h) * Tcap;
     if (qs.sel && T / qs.kpool > qs.top) {   // QSA: the cells of the selected pools and the tail; the rest weigh 0
         // (gather mode: the n entries of the pool list, the cells of other rows' pools weighing 0 here)
-        const int kp = qs.kpool, tail0 = T / kp * kp, n = qsa_rows_n(qs, T);
+        const int kp = qs.kpool, tail0 = T / kp * kp, n = qsa_rows_n(qs, r, T);
         const uint8_t* sl = qs.sel + (int64_t) r * qs.stride;
         float m = -INFINITY;
         for (int j = threadIdx.x; j < n; j += blockDim.x) {
-            const int t = qsa_cell(qs, j);
+            const int t = qsa_cell(qs, r, j);
             if (t < T && (t >= tail0 || sl[t / kp])) m = fmaxf(m, s[j]);
         }
         const float mx = attn_block_max(m, red);
         float e = 0.0f;
         for (int j = threadIdx.x; j < n; j += blockDim.x) {
-            const int t = qsa_cell(qs, j);
+            const int t = qsa_cell(qs, r, j);
             const bool keep = t < T && (t >= tail0 || sl[t / kp]);
             const float v = keep ? expf(s[j] - mx) : 0.0f;
             s[j] = v;
@@ -1009,23 +1011,34 @@ __global__ void __launch_bounds__(256) k_attn_pv_g(const float* sc, const __half
     const int d = blockIdx.x * 32 + (threadIdx.x & 31), slot = threadIdx.x >> 5;
     // flag 8 with the fp16 probabilities, this thread's queries (<= 4) all of one cell count: each V pair loaded and
     // converted once for all of them (per query the same fp16 products and sums as below)
-    bool fused = (flags & 8) && ph && NQ <= 32;
+    const bool gm = qsl.list && (flags & 8) && ph && G == 8 && R <= 4;   // gather mode: per-row queries
+    const int grow = slot / 2;
+    auto qof = [&](int a) { return gm ? grow * G + (slot % 2) * 4 + a : slot + 8 * a; };
+    bool fused = gm || ((flags & 8) && ph && NQ <= 32);
     int nkv = 0, Tm = 0, Tw = 0, nq = 0;   // Tm: entries, Tw: cells written
-    if (fused)
+    if (gm) {
+        if (grow < R) {
+            const int Tr = pos ? pos[grow] + 1 : T0, T = qsa_rows_n(qsl, grow, Tr);
+            nq = 4;
+            nkv = (T + 255) / 256 * 256;
+            Tm = T;
+            Tw = Tr;
+        }
+    } else if (fused)
         for (int qi = slot; qi < NQ; qi += 8, ++nq) {
-            const int Tr = pos ? pos[qi / G] + 1 : T0, T = qsa_rows_n(qsl, Tr), nk = (T + 255) / 256 * 256;
-            if (nq && nk != nkv) fused = false;
+            const int Tr = pos ? pos[qi / G] + 1 : T0, T = qsa_rows_n(qsl, qi / G, Tr), nk = (T + 255) / 256 * 256;
+            if ((nq && nk != nkv) || qsa_gathered(qsl, Tr)) fused = false;
             nkv = nk;
             Tm = max(Tm, T);
             Tw = max(Tw, Tr);
         }
-    if (fused) {
+    if (fused && nq) {
         constexpr int CH = 8;
         const int B = attn_llama_b(nkv), i0 = g * CH;
         const __half2* pa[4];
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
-            const int qi = min(slot + 8 * a, NQ - 1), r = qi / G, hh = kh * G + qi % G;
+            const int qi = min(qof(a), NQ - 1), r = qi / G, hh = kh * G + qi % G;
             pa[a] = (const __half2*) (ph + ((int64_t) r * H + hh) * Tcap);
         }
         __half2 acc[4][CH];
@@ -1047,7 +1060,8 @@ __global__ void __launch_bounds__(256) k_attn_pv_g(const float* sc, const __half
                     const int c2 = base + ib + c;
                     if (ib + c < B && c2 < nkv / 2) {
                         const int t0 = 2 * c2, t1 = t0 + 1;
-                        const int x0 = t0 < Tm ? qsa_cell(qsl, t0) : Tw, x1 = t1 < Tm ? qsa_cell(qsl, t1) : Tw;
+                        const int x0 = t0 < Tm ? (gm ? qsa_cell(qsl, grow, t0) : t0) : Tw;
+                        const int x1 = t1 < Tm ? (gm ? qsa_cell(qsl, grow, t1) : t1) : Tw;
                         const float v0 = x0 < Tw ? kv_ld(Vd + x0 * vs) : 0.0f;
                         const float v1 = x1 < Tw ? kv_ld(Vd + x1 * vs) : 0.0f;
                         const __half2 vh = __floats2half2_rn(v0, v1);
@@ -1065,13 +1079,13 @@ __global__ void __launch_bounds__(256) k_attn_pv_g(const float* sc, const __half
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
             if (a >= nq) break;
-            const int qi = slot + 8 * a, r = qi / G, hh = kh * G + qi % G;
+            const int qi = qof(a), r = qi / G, hh = kh * G + qi % G;
             part[(((int64_t) g * R + r) * H + hh) * D + d] = o[a];
         }
     }
     for (int qi = slot; !fused && qi < NQ; qi += 8) {
         const int r = qi / G, hh = kh * G + qi % G;
-        const int Tr = pos ? pos[r] + 1 : T0, T = qsa_rows_n(qsl, Tr);
+        const int Tr = pos ? pos[r] + 1 : T0, T = qsa_rows_n(qsl, r, Tr);
         const float* p = sc + ((int64_t) r * H + hh) * Tcap;
         float o = 0;
         if (flags & 8) {
@@ -1089,7 +1103,7 @@ __global__ void __launch_bounds__(256) k_attn_pv_g(const float* sc, const __half
                         const int c2 = base + i0 + c;
                         if (i0 + c < B && c2 < nkv / 2) {
                             const int t0 = 2 * c2, t1 = 2 * c2 + 1;
-                            const int x0 = t0 < T ? qsa_cell(qsl, t0) : Tr, x1 = t1 < T ? qsa_cell(qsl, t1) : Tr;
+                            const int x0 = t0 < T ? qsa_cell(qsl, r, t0) : Tr, x1 = t1 < T ? qsa_cell(qsl, r, t1) : Tr;
                             const float v0 = x0 < Tr ? kv_ld(&V[((int64_t) x0 * Hkv + kh) * D + d]) : 0.0f;
                             const float v1 = x1 < Tr ? kv_ld(&V[((int64_t) x1 * Hkv + kh) * D + d]) : 0.0f;
                             const float p0 = t0 < T ? p[t0] : 0.0f, p1 = t1 < T ? p[t1] : 0.0f;
@@ -1104,7 +1118,7 @@ __global__ void __launch_bounds__(256) k_attn_pv_g(const float* sc, const __half
             const int ta = (int) ((int64_t) T * g / kAttnGg), tz = (int) ((int64_t) T * (g + 1) / kAttnGg);
 #pragma unroll 4
             for (int t = ta; t < tz; ++t) {
-                const int x = qsa_cell(qsl, t);
+                const int x = qsa_cell(qsl, r, t);
                 if (x < Tr) o += p[t] * kv_ld(&V[((int64_t) x * Hkv + kh) * D + d]);
             }
         }
@@ -1134,7 +1148,8 @@ void attn_launch(const float* q, const KT* K, const KT* V, float* out, int T0, c
     if (probs && R != 1) throw std::runtime_error(std::string(what) + ": probs for one row only");
     if (qsel.list && probs) throw std::runtime_error(std::string(what) + ": QSA gather: no probs");
     // entries per row: the cells, or in gather mode at most the list's cells
-    const int Tcap = std::max(qsel.list ? std::min(T_max, qsa_list_cap(R, qsel.top, qsel.stride) * qsel.kpool) : T_max, 1);
+    if (qsel.list && (H / Hkv) % 8) throw std::runtime_error(std::string(what) + ": QSA gather needs H / Hkv % 8 == 0");
+    const int Tcap = std::max(qsel.list ? std::min(T_max, qsel.lcap * qsel.kpool) : T_max, 1);
     const int Tc = (Tcap + 255) / 256 * 256;   // Tc: rows padded to 256 cells
     AttnScratch& a = attn_scratch((size_t) R * H * Tc * 3 / 2 + 64, (size_t) std::max(kAttnG, kAttnGg) * R * H * D, (size_t) std::max(R * H, 64), s);
     const int64_t qs = (int64_t) H * D;
@@ -1579,24 +1594,19 @@ __global__ void __launch_bounds__(1024) k_qsa_select(const float* score, const i
     }
 }
 namespace {
-// gather mode: the pools any of the R rows attends to, in order (a dense row: all its pools; a QSA row: its selected
-// pools and its tail pool), into list, their number into *ucnt
-__global__ void __launch_bounds__(1024) k_qsa_union(const uint8_t* sel, const int* pos, int R, int kp, int top,
-                                                    int stride, int* list, int* ucnt) {
+// gather mode: row r's pools in order (a dense row: all of them; a QSA row: its selected pools and its tail pool)
+// into list + r * lcap, their number into ucnt[r]
+__global__ void __launch_bounds__(1024) k_qsa_list(const uint8_t* sel, const int* pos, int kp, int top, int stride,
+                                                   int* list, int* ucnt, int lcap) {
     __shared__ unsigned wsum[32];
-    int maxT = 0;
-    for (int r = 0; r < R; ++r) maxT = max(maxT, pos[r] + 1);
-    const int np = (maxT + kp - 1) / kp;
+    const int r = blockIdx.x, T = pos[r] + 1, nv = T / kp;
+    const int np = (T + kp - 1) / kp;
+    list += (int64_t) r * lcap;
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
     unsigned base = 0;
     for (int p0 = 0; p0 < np; p0 += blockDim.x) {
         const int p = p0 + threadIdx.x;
-        bool in = false;
-        if (p < np)
-            for (int r = 0; r < R && !in; ++r) {
-                const int T = pos[r] + 1, nv = T / kp;
-                in = p * kp < T && (nv <= top || p >= nv || sel[(int64_t) r * stride + p]);
-            }
+        const bool in = p < np && (nv <= top || p >= nv || sel[(int64_t) r * stride + p]);
         const unsigned b = __ballot_sync(0xffffffffu, in);
         if (lane == 0) wsum[wid] = __popc(b);
         __syncthreads();
@@ -1609,7 +1619,7 @@ __global__ void __launch_bounds__(1024) k_qsa_union(const uint8_t* sel, const in
         __syncthreads();
         base += tot;
     }
-    if (threadIdx.x == 0) *ucnt = (int) base;
+    if (threadIdx.x == 0) ucnt[r] = (int) base;
 }
 }  // namespace
 void qsa_select_rows(const float* kraw, float* q, float* kraw_cache, float* pool_cache, const float* k_norm_w,
@@ -1624,7 +1634,7 @@ void qsa_select_rows(const float* kraw, float* q, float* kraw_cache, float* pool
     k_qsa_score<<<dim3((unsigned) ((qs.stride + 127) / 128), R), 128, (size_t) Hi * D * 4, s>>>(
         q, pool_cache, pos, Hi, D, kp, qs.top, 1.0f / sqrtf((float) D), score, qs.stride);
     k_qsa_select<<<R, 1024, 0, s>>>(score, pos, kp, qs.top, qs.stride, (uint8_t*) qs.sel);
-    if (qs.list) k_qsa_union<<<1, 1024, 0, s>>>(qs.sel, pos, R, kp, qs.top, qs.stride, qs.list, qs.ucnt);
+    if (qs.list) k_qsa_list<<<R, 1024, 0, s>>>(qs.sel, pos, kp, qs.top, qs.stride, qs.list, qs.ucnt, qs.lcap);
     check("qsa_select_rows");
 }
 

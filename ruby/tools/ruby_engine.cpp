@@ -98,9 +98,6 @@ int main(int argc, char** argv) {
         mo.expert_profile = profile;
         mo.expert_gib = expert_gib;
         if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
-        mo.ctx = ctx_opt;
-        ruby::Model m(mo);
-        const int nv = m.hp().n_vocab;
         std::vector<int32_t> toks;
         if (!tokens_file.empty()) {
             std::ifstream f(tokens_file);
@@ -127,6 +124,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         const int P = (int) toks.size(), ctx = P + n_gen + 16;
+        mo.ctx = std::max(ctx_opt, ctx) + 8;   // the KV cache kept free of experts (else WDDM pages it to host memory)
+        ruby::Model m(mo);
+        const int nv = m.hp().n_vocab;
 
         std::vector<int32_t> rseq = toks;
         std::vector<uint64_t> rhash;
