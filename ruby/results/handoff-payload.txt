@@ -1,0 +1,18 @@
+== result 0 floats
+graph, CPU hot: doorbell->result         4.1       7.2      13.3      74.8       0.314        1.00
+persistent, CPU hot                      3.1       4.1       4.1      91.1       0.221        1.00
+graph, CPU park: doorbell->result        4.1      11.3      14.3      66.6       0.372        1.00
+graph host node (no spin)               12.3      29.7      38.9     256.0       0.772        0.00
+no CPU (publish->consume only)           2.0       2.0       2.0       4.1       0.185        0.00
+== result 2048 floats
+graph, CPU hot: doorbell->result        10.2      11.3      13.3     110.6       0.527        1.90
+persistent, CPU hot                      9.2       9.2      10.2      80.9       0.440        1.80
+graph, CPU park: doorbell->result        9.2      12.3      19.5      76.8       0.522        1.70
+graph host node (no spin)               33.8      36.9      45.1     262.1       1.437        0.00
+no CPU (publish->consume only)           6.1       7.2       7.2      19.5       0.372        0.00
+== result 8192 floats
+graph, CPU hot: doorbell->result        26.6      28.7      42.0     299.0       1.230        4.00
+persistent, CPU hot                     25.6      26.6      29.7     317.4       1.126        3.90
+graph, CPU park: doorbell->result       26.6      28.7      42.0     320.5       1.224        3.90
+graph host node (no spin)               51.2      54.3      71.7     276.5       2.142        0.00
+no CPU (publish->consume only)          20.5      21.5      21.5      37.9       0.938        0.00

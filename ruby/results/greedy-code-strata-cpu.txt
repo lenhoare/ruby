@@ -1,0 +1,23 @@
+qwen4exp: vocab 248320, embd 2048, 40 layers (30 GDN, 10 attention) + 1 MTP; attention 16/2 heads x 256, rope 64 dims base 1e+07; MoE 8 of 256 x 512 + shared 512; HC 4 x lr 256; GDN k 16 / v 32 heads x 128, conv 4; QSA top 2048; PLE layer 1, 16 heads x 128
+weights: 1.81 GiB in VRAM (0.5 s); expert arena 7.20 GiB: 6541 / 10240 trunk experts, 0 / 256 MTP (1.7 s)
+reading D:/models/qw4-oracle/code-strata/dump.bin ...
+pos 1/552  0.08 s/tokenpos 17/552  0.06 s/tokenpos 33/552  0.06 s/tokenpos 49/552  0.06 s/tokenpos 65/552  0.06 s/tokenpos 81/552  0.06 s/tokenpos 97/552  0.06 s/tokenpos 113/552  0.06 s/tokenpos 129/552  0.06 s/tokenpos 145/552  0.06 s/tokenpos 161/552  0.06 s/tokenpos 177/552  0.06 s/tokenpos 193/552  0.06 s/tokenpos 209/552  0.06 s/tokenpos 225/552  0.06 s/tokenpos 241/552  0.06 s/tokenpos 257/552  0.06 s/tokenpos 273/552  0.06 s/tokenpos 289/552  0.06 s/tokenpos 305/552  0.06 s/tokenpos 321/552  0.06 s/tokenpos 337/552  0.06 s/tokenpos 353/552  0.06 s/tokenpos 369/552  0.06 s/tokenpos 385/552  0.06 s/tokenpos 401/552  0.06 s/tokenpos 417/552  0.06 s/tokenpos 433/552  0.06 s/tokenpos 449/552  0.06 s/tokenpos 465/552  0.06 s/tokenpos 481/552  0.06 s/tokenpos 497/552  0.06 s/tokenpos 513/552  0.06 s/tokenpos 529/552  0.06 s/tokenpos 545/552  0.06 s/tokenpos 552/552  0.06 s/token
+
+forced run, numerics llama, 552 positions (552 prompt)
+  pos 3: ruby 264 (11.2981) vs llama.cpp 321; llama.cpp's top-2 321/264 gap 0.0239, ruby's gap 0.4916 -> REAL DIFFERENCE
+  pos 17: ruby 11 (17.0075) vs llama.cpp 4702; llama.cpp's top-2 4702/11 gap 0.2299, ruby's gap 0.2188 -> REAL DIFFERENCE
+  pos 31: ruby 248044 (11.6866) vs llama.cpp 1510; llama.cpp's top-2 1510/2400 gap 0.3981, ruby's gap 2.4986 -> REAL DIFFERENCE
+  pos 57: ruby 321 (27.3336) vs llama.cpp 1866; llama.cpp's top-2 1866/321 gap 0.1660, ruby's gap 0.2055 -> REAL DIFFERENCE
+  pos 113: ruby 4536 (25.5398) vs llama.cpp 7873; llama.cpp's top-2 7873/4536 gap 0.1720, ruby's gap 0.2066 -> REAL DIFFERENCE
+  pos 153: ruby 999 (24.4250) vs llama.cpp 440; llama.cpp's top-2 440/999 gap 0.1945, ruby's gap 0.0441 -> REAL DIFFERENCE
+  pos 176: ruby 9764 (25.0643) vs llama.cpp 60856; llama.cpp's top-2 60856/9764 gap 0.1972, ruby's gap 0.3152 -> REAL DIFFERENCE
+  pos 190: ruby 635 (26.1357) vs llama.cpp 958; llama.cpp's top-2 958/635 gap 0.1548, ruby's gap 0.1131 -> REAL DIFFERENCE
+  pos 207: ruby 6558 (21.2944) vs llama.cpp 13262; llama.cpp's top-2 13262/6558 gap 0.0865, ruby's gap 0.1382 -> REAL DIFFERENCE
+  pos 228: ruby 6572 (25.0468) vs llama.cpp 11; llama.cpp's top-2 11/6572 gap 0.0024, ruby's gap 0.0298 -> near-tie
+  pos 377: ruby 638 (30.1958) vs llama.cpp 869; llama.cpp's top-2 869/638 gap 0.9456, ruby's gap 0.0672 -> REAL DIFFERENCE
+  pos 506: ruby 198 (25.5403) vs llama.cpp 30; llama.cpp's top-2 30/198 gap 0.4282, ruby's gap 0.1123 -> REAL DIFFERENCE
+  pos 544: ruby 615 (19.7885) vs llama.cpp 75555; llama.cpp's top-2 75555/615 gap 0.2896, ruby's gap 0.6852 -> REAL DIFFERENCE
+argmax judged at 552 positions: 1 near-ties (gap <= 0.01), 12 real differences
+logits at 24 dumped positions: mean rel 8.06e-02, worst 2.89e-01
+router top-8 set differs in 243 of 960 (layer, position) at the dumped positions
+experts: 176640 routed, 63670 on the CPU path (15.40 ms a token, 133.5 us an expert, 6 threads), 0 staged from host

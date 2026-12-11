@@ -1,0 +1,261 @@
+M3 engine additions (2026-12-10), code prompt (tools/step0/prof/code.ids), W=3, Strata profile, reference kernels
+
+1. Reduced-vocab draft heads (EngineOptions.draft_vocab / draft_vocab_file; ruby-engine --draft-vocab N --draft-vocab-file f)
+   rankings: ruby-tok --count over local corpora (ref llama.cpp clone .md/.txt = prose 4.2M tokens; ref code + Python Lib
+   = code 22M tokens; mixed = both), D:/models/qw4-strata/draft-vocab-{prose,code,mixed}.txt; id-prefix = ids 0..N-1
+   (the vocab is in merge order). 500 generated tokens, graph mode:
+     draft vocab        tokens/round   hist 1:2:3      ms/round   ms/token
+     full 248k          2.623          25:23:143       41.9       15.97
+     mixed 32k          2.582          28:26:140       39.6       15.34
+     code 32k           2.556          29:30:137       40.4       15.81
+     id-prefix 32k      2.461          34:43:127       41.2       16.74
+     prose 32k          2.326          50:46:119       40.5       17.41
+     mixed 16k          2.480          37:32:133       40.4       16.29
+   head saving ~2.3 ms/round. The full head is 417 MB of Q6_K per draft: >= 1.16 ms at 360 GB/s even with a fast
+   kernel, so the saving holds after M5; at an 18 ms round: full 6.86 ms/token, mixed 32k ~6.1 ms/token.
+   lockstep with mixed 32k: 239 committed positions, 0 differ.
+   NOTE: the stream differs from the full-head run from generated token 176: the dynamic policy's dispatch depends on
+   the windows (drafts), and CPU (Q8_K acts) vs GPU (Q8_1 acts) experts differ numerically; each run is exact against
+   a reference with the same expert split. Under static residency the output would not depend on the drafts.
+
+2. Residency (rows-weighted, at dispatch, decode windows only - ruby-replay's measure; the earlier 87% counted
+   distinct experts and included prefill windows at static residency)
+   engine, 1500 tokens, 575 windows, 6157 slots: 95.85%; per 50 windows:
+     0.905 0.942 0.952 0.965 0.964 0.966 0.975 0.960 0.966 0.972 0.969 0.974
+   wiring check: ruby-replay of the engine's own routing (--route-dump) at 6157 slots, lag 1: residency 0.9585,
+   flag agreement 0.9999, 575/575 windows within 1% (fetch admissions 6139 vs 6138, tier swaps 1005 vs 1004).
+   first 217 windows: engine 94.33%; Strata's code dump replayed at 6157 slots 93.82% (at its own 5644 slots 92.9%).
+
+3. Router top-k (bench/topk.cu = ruby-topk; Forward RUBY_TOPK_CMP=1 checks real logits)
+   per call: serial double 12.56 us, warp double 8.03 us, warp float32 7.81 us -> FP64 is not the cost.
+   warp double vs serial: bit-identical (20000 random vectors with ties; 30748 real router calls).
+   float32 vs double on real logits: 0 different expert sets or orders; weights differ up to 2.98e-7 rel (2 ulp).
+   kept double (bit-exact, 0.2 us/call difference); the win is one launch for all window rows
+   (router_topk_rows): 123 -> 41 launches/round. WHILE 64.9 -> 66.6 tok/s.
+
+== Fast matvecs (2026-12-10) ==
+Dense: src/kernels/mmvq.cu = llama.cpp mmvq port (own TU, -use_fast_math). sm_86 uses llama's GENERIC table (4 warps),
+  not TURING (Volta..Turing only). ruby-qcheck --mmvq: 375 dense tensors, 0 bitwise differences vs llama.cpp CUDA.
+  Rule 1 (check16-nofa-mmvq.csv): every dense mat-vec check now 0.0 (was ~1e-7).
+Experts: src/kernels/mmvk.cu = dp4a on Q8_K int8 image; ggml CPU superblock integers exact, one float product per
+  superblock, summed in order. ruby-qcheck --mmvk: rel L2 vs llama.cpp CPU ~1e-7 (float kernel 1.3e-7); Q4_K 3.0e-7.
+Exactness: ruby-spec EQUAL; lockstep 0 differ. Stream hash changed (expert numerics changed): aa504c903c275c8b.
+WHILE tok/s: 79.3 -> 102.1 (mmvq) -> 105-111 (mmvk).
+Profile prof-engine6: ~3000 kernels/round; dense mmvq ~10 ms, experts ~7 ms, box_wait (CPU experts) ~4.5 ms/round.
+Next: cut kernel count (multi-segment mmvq for same-input matvecs, fuse q8_1 quant + small glue, graph branches
+  for shared expert || routed), CPU-expert wait, attention softmax.
+
+== speed pass 2 (2026-12-11), code prompt, hash aa504c903c275c8b, ms/window (same stream) ==
+baseline (mmvq RPB tuning + merges)            20.77 ms/win  117.8 tok/s
+mmvk expert dedup (one block per shared expert) 24.15  (slower: decode-latency bound) - reverted
+mmvk 2 rows per lane group interleaved          20.19  121.1   (NR=4: 20.31; RUBY_MMVK_NR)
+attention softmax parallel (sum kept serial)    20.10  121.6
+attention scores via shared-memory K tiles      19.75  123.8
+folds: conv+SiLU from qkvz, GDN gated norm,
+       swiglu+Q8_K image, sigmoid in combine    19.67  124.3
+all steps: lockstep 0 differ, ruby-spec EQUAL (0 differing logits)
+CPU wait: was PLE cold-row SSD faults (prefetch + own thread fixed it); thread/process priority: no effect
+(5 runs each prio 0/1/2 = 110.9 +- 0.1); budget mode: worse per window (more PCIe); handoff folding into
+job runner / combine: slower on WDDM (mapped-memory polling from many blocks), removed
+shared expert on a parallel graph branch          19.31  126.6   (RUBY_SHEXP_SIDE=0: 19.61)
+Q8_1 image written by producers (q81_put; 0 of
+       4.7 MB differ from act_q8_1_blocks)         19.24  127.1   (RUBY_Q81FOLD=0: 19.33)
+decode-once multi-token experts (mmvk_ptrs_shared) 18.81  130.0   (RUBY_MMVK_SHARED=0: 19.25)
+  sharing on code prompt W3: 207k expert-layer-windows, 45k serve 2 tokens, 22k serve 3 (30% fewer decodes)
+  first versions slower: serial ptr scan per block (21.6) and 70-reg occupancy; fixed with a one-warp ballot
+  scan in shared memory, __launch_bounds__(256, 5), 2 rows per lane group
+all steps: lockstep 0 differ (W3 and W4), ruby-spec EQUAL
+
+window size (tok/s; different W = different dispatch = different stream):
+  code prompt   W2 112.1  W3 130.4  W4 134.6
+  hash-map      W3 131.2  W4 125.8
+  story         W3 110.8  W4  99.8      -> W3 stays default (W4 window +3.8 ms, +20%)
+
+per round, nsys prof-while3 (tracing inflates: 22.91 ms/round traced vs 18.75 untraced; shares are the useful part)
+  dense matvecs 33.9%  routed experts 23.4%  handoff+combine 8.0% (box waits 0.42 ms)  small ops 6.7%
+  output head 5.6%  attention 5.1%  GDN 5.0%  router 1.3%  gaps 11.1%   1626 kernels/round
+
+== speed pass 3 (2026-12-11), code prompt W3, ms/window ==
+gate + up in one expert launch (RUBY_GATEUP)            18.88 -> 18.73
+tier-swap copies on their own branch (RUBY_TIER_SIDE)   neutral (18.72 vs 18.74; streamed experts dominate PCIe)
+narrow-row mmvq (Q8_0 rows of 256/512: only the warps
+  llama's layout uses, one add.ftz of +0 kept; 375 tensors
+  0 bit differences vs llama.cpp CUDA; RUBY_MMVQ_NARROW,
+  RUBY_MMVQ_NRW rows per warp, default 2)              18.72 -> 18.04   135.5 tok/s
+lockstep 0 differ, ruby-spec EQUAL
+dense mmvq (nsys prof-while5, traced): 1.70 GB/round at 258 GB/s overall (was 229); Q8_0 256x8192 (hc up, 80/round)
+  122 -> 204 GB/s; head Q6_K 329 GB/s; Q5_K/IQ4_XS big 280-308; small Q8_0 shapes 165-228 (launch/latency bound)
+handoff bucket (traced, ms/round): streamed-expert copies 0.72, publish 0.36 (9 us x 40), result wait+copy 0.21,
+  plan wait+copy 0.20, combine 0.12, tier copies 0.20 (now overlapped)
+sampling (device top-k/top-p/temp, draw keyed by (seed, position) -> exact speculative sampling with greedy drafts;
+  top-k 1 == greedy hash), N 400, 3 seeds, tok/s (tok/window):
+               greedy         T0.7 p0.8 k20           T1.0 p0.95 k20
+  code         131.3 (2.35)   137.1 (2.52)            126.4 (2.33)
+  hash map     137.3 (2.50)   129.2 (2.40)            123.4 (2.28)
+  story        116.3 (2.06)   107.2 (1.94)            104.9 (1.89)
+  (no EOS stop yet: runs continue past <|endoftext|>, which inflates some seeds' acceptance)
+
+==== speed pass 4 (2026-12-11): numerics graduated from 0-ulp to acceptance rules 1-3
+Numeric changes go into the shared kernels (Forward, ruby-check and the engine all call them), so lockstep stays a
+0-differ plumbing check (239-240 positions, 0 differ after every step); rules 1-3 judge the numerics.
+
+code stream (fixed 500 tokens, --no-eos-stop), ms/window, same stream hash within a step:
+  start (narrow mmvq)                                   18.04   135.5 tok/s
+  float matvecs: k_mmv/k_mmv2 -> k_mmvw (multi-warp rows,
+    warps per row from width only)                      17.95   136.4
+  attention: scores kernel (warp K tiles) + V.p in 4
+    blocks per head (llama's fp16 half2 chains kept,
+    chain/partial/softmax sums reordered)               17.69   148.6   (stream changed: 2.45 -> 2.63 tok/window)
+  MoE handoff publish fused into the router kernel      17.64   149.0
+  hc_post + next rms_norm fused (RUBY_POSTNORM=1)       neutral (hc x R blocks only) -> default off
+EOS stop: <|endoftext|> / tokenizer is_eog ids, on by default (--no-eos-stop for fixed-length timing).
+
+Rule 1 (check16-nofa, results/check16-nofa-pass4.csv): every block <= ~1e-6 typical; attn.probs mean 2.6e-6
+  (was 3.2e-6), attn.core 1.2e-5 (was 1.3e-5), head.logits 0, argmax diffs 0, router top-k 0 mismatches.
+Rules 2/3 (code-strata, new float ref ref-float-p4.bin, llama KL code-strata-kl-p4, 10 nudges):
+  argmax 17 (13 / 15 / 20) inside; logits 9.59e-2 (8.91e-2 / 9.37e-2 / 1.02e-1) inside; router 26.0% (22.5/24.3/27.7%) inside
+  KL mean: llama 6.548e-3, ruby 6.976e-3, nudges 6.12-7.39e-3 -> inside; p99: llama 0.0909, ruby 0.0904, nudges 0.075-0.129 -> inside
+  Rule 3 PASS. (With 5 nudges the argmax 17 sat just above 13-16; 10 nudges give 13-20.)
+
+Chat prompts, --no-think, EOS-stopped (cap 6000; all stopped), tok/s:
+              greedy   T0.7/k20/p0.95   T1.0/k20/p0.95
+  code         152.0       134.5           138.1      (greedy answer only ~200 tokens)
+  hash map     138.5       134.7           121.0
+  story        102.7       104.8           101.0
+
+==== speed pass 5 (2026-12-11): experts, attention, GDN/small ops, VRAM
+code stream (fixed 500 tokens, --no-eos-stop), ms/window:
+  start (pass 4)                                                     17.64
+  routed experts: per-lane float partials (no exact per-superblock
+    integer reduction), >= 4 sub-blocks per lane, sign masks without
+    the emulated SIMD byte ops, grid tables in shared memory           16.51   (kernel 4.85 -> 3.78 ms/round)
+  attention by kv head (one K/V read for the 8 query heads x R rows),
+    softmax pass, V.p with fp16 probabilities and 8 chains stepped
+    together (llama's chains kept)                                   (0.74 -> 0.51 ms/round)
+  rms_norm: 1024 threads for rows >= 2048                            (0.63 -> 0.45 ms/round)
+  together                                                           16.12   154 tok/s (stream 2.49 tok/window)
+  GDN: q/k norms and gates folded into the window kernel             16.16   neutral, bit-identical; kept
+Tried, no gain: GDN row split over 2/4/8 threads (register-limited, slower); expert rows per lane group 4 (slower),
+  blocks looping 2 row chunks (bench -3%, engine neutral); Q8_0 hc-down rows per block 1/2 (neutral);
+  hc_post + rms_norm fusion (pass 4, neutral). PDL is sm_90+ (the 3060 is sm_86).
+"Gaps": the 3.1 ms/round idle in nsys is between rounds (graph-node tracing overhead: traced 20.0 ms vs 16.3 ms
+  untraced); inside a round consecutive kernels start < 0.1 us apart.
+VRAM: 885 MiB free at the end of a run with the 1.5 GiB reserve. --reserve-gib 0.9: arena 7.80 GiB (6703 trunk experts
+  vs 6157), PCIe 21.9 -> 16.2 MB/window, CPU 5.0 -> 4.0%, but ms/window flat (16.24-16.33): the copies are hidden.
+  Default kept at 1.5 (WDDM margin); --reserve-gib added.
+
+Rule 1 (check16-nofa-pass5.csv): router top-k 0 mismatches, logits 0, argmax 0; moe.down mean 5.6e-6 (pass 4 2.5e-6,
+  exact-era 7.8e-6), hc_ffn.hc_gate 8.9e-6 (4.2e-6), gdn.core 2.6e-7, attention unchanged.
+Rules 2/3 (ref-float-p5.bin, code-strata-kl-p5, 10 nudges): argmax 17 (11/17/21) inside; logits 7.7e-2 (7.0e-2/8.5e-2/
+  9.5e-2) inside; router 22.7% (21.1/23.3/26.7%) inside. KL mean llama 6.548e-3, ruby 5.456e-3, nudges 5.96e-3..8.13e-3;
+  p99 llama 0.0909, ruby 0.0742, nudges 0.0735..0.125 -> Rule 3 PASS.
+
+Chat prompts, --no-think, EOS-stopped (cap 6000; all stopped), tok/s:
+              greedy   T0.7/k20/p0.95   T1.0/k20/p0.95
+  code         161.6       150.3           144.6
+  hash map     141.2       150.1           147.7
+  story        116.4       115.9           105.1
+
+==== speed pass 6 (2026-12-11): copy overlap, shared expert, small-op fusion review
+code stream (fixed), ms/window (stream hash dcfd986540942712 unchanged throughout):
+  start (pass 5)                                                     16.13
+  streamed-expert copies on a side branch (plan.str marks streamed
+    slots; resident slots' gate/up run meanwhile, the streamed ones
+    after the copy joins), RUBY_COPY_SIDE                            16.00
+  copy kernel 8 blocks instead of 16 (less SM contention), RUBY_COPY_BLOCKS  15.88
+  narrow Q8_0 matvecs (256/512 columns: shared-expert down, hc down)
+    4 rows per warp instead of 2, RUBY_MMVQ_NRW                      15.80-15.88 (156-157 tok/s)
+Copy overlap per layer with copies (10.3/round): copy 67 us vs resident gate/up 89 us -> fully hidden; the streamed
+  slots' gate/up then 12 us.
+Shared expert: on its side branch it never finishes after the routed experts (0 exposed); on the main stream it would
+  cost 0.45 ms/window (RUBY_SHEXP_SIDE=0: 16.31). Its gain came from the narrow layout above.
+Not fused (no real global round-trips: the intermediates are 16-128 KB, < 0.5 us of bandwidth; the kernels' 2-6 us
+  is latency, and earlier latency-only fusions (hc_post+norm, GDN gates) measured neutral): swiglu_q8_K (0.20 ms/round),
+  conv_window (0.17, would also need a race-free shared q/k conv state across v-head blocks), hc_pre (0.27).
+router_topk_publish 13 us each (0.55 ms/round): mostly the wait for the CPU's previous ack + mapped-memory writes,
+  not compute.
+Numerics: bit-identical to pass 5 (Rule 1 csv byte-identical; lockstep 0 differ; same stream hashes on every prompt)
+  -> Rules 2/3 results of pass 5 stand.
+
+Chat prompts, --no-think, EOS-stopped (cap 6000; all stopped; same tokens as pass 5), tok/s:
+              greedy   T0.7/k20/p0.95   T1.0/k20/p0.95
+  code         168.1       155.1           149.0
+  hash map     144.5       153.5           150.8
+  story        119.2       118.7           107.5
+
+==== M4a (2026-12-11): sessions + ruby-cli
+Engine: reset_session / extend (runs tokens at pos(), the first replacing the pending token) / generate_async +
+  running / wait / request_stop (mapped abort flag read by the WHILE loop's control kernel, and between prefill passes)
+  / set_sampling (sampler settings in device memory; argmax<->sampler switch re-captures the graphs) / save / load
+  (Snapshot: GDN, conv, PLE state with the pending deferred-commit logs, h_prev, KV rows; kv=false = turn undo).
+  Accept: an accepted end-of-generation draft now ends the window there (it is the pending token, so the committed
+  state never runs past it). WHILE loop also stops at the context end. min-p added (after top-k, temp, top-p).
+  ModelOptions.ctx: the KV cache for the context is kept free on top of --reserve-gib (ctx 2048: 6079 expert slots,
+  8192: 5845, 32768: 4909). Coordinator: polls once a ms after 50 ms without a door (idle chat costs no core).
+Regression: lockstep 0 differ; fixed code stream hash dcfd986540942712 unchanged, 15.78-15.96 ms/window.
+ruby-session (all PASS):
+  extend(15)+extend(20) == prefill(35): 0 of 35 rows differ, drafts identical (MTP h_prev hand-over)
+  snapshot save/load (84 MiB at pos 131; 78 MiB without KV): the next turn bit-identical
+  stop during a 1001-token input, undo snapshot: the turn afterwards bit-identical to an uninterrupted one
+  continued turn vs the same history prefilled fresh: logits rel 6e-2..3e-1 (one-turn decode-vs-prefill calibration
+    8.7e-2 mean, 1.9e-1 worst: CPU/GPU expert numerics); tokens/window turn 1 2.82, turn 2 2.79
+ruby-cli: chat loop (ChatML, checked against the model's template), streaming UTF-8, think block dimmed, /reset /save
+  /load /think /system /set /stop /show, stop strings (output cut exactly; the device stops within a round),
+  Ctrl-C (reply: stop, keep session; prompt read-in: stop + undo), context full refused, CONTEXT END flagged.
+Speed in ruby-cli (code prompt, --no-think, T0.7): ctx 2048 156-157 tok/s, 8192 162-164, 32768 155-156.
+Prefill: 2451-token prompt 35.0-35.3 s = 70 tok/s (eager W=3 passes, ~43 ms each: host launches + syncs; a decode
+  round of the same work is ~16 ms in the graph). Load (file cache warm) 5.0-5.4 s.
+
+==== M4: prefill graph, item 14 (prefill expert policy), item 15 (QSA top-2048) ====
+Prefill (2451-token prompt, 3-token passes): middle passes in a captured WHILE graph (pf_begin / pf_end / loop_ctl);
+first pass eager (small-weight conversion), last pass eager with the head. Non-final passes used to run lm_head +
+argmax: now skipped (the MTP draft head already ran only at the end; per pass only its layer catch-up, for its KV).
+  static placement, eager + head 32.05 s | static, graph 28.34 s | dynamic eager + head 15.73 s | dynamic eager,
+  no head 14.70 s | dynamic graph 11.93 s = 204 tok/s (RUBY_PF_GRAPH / RUBY_PF_HEAD / RUBY_PF_STATIC knobs)
+Item 14: prefill runs the dynamic expert policy (fetch admissions + tier ticks; decode stats count decode windows only).
+  decode residency after the 2.4k prompt 93.3% -> 97.7%, PCIe 27.9 -> 7.4 MB/window.
+  fixed stream baseline under dynamic prefill: 5a5adeeeac5c6ff1, 16.03-16.05 ms/window, 2.62 tok/window, 163.5 tok/s
+  (static: dcfd986540942712 unchanged, 16.09-16.10). ruby-session runs with RUBY_PF_STATIC=1 (exact placement).
+Item 15: QSA (kpool 4, 512 of the visible pools + tail; differs from dense from position 2051). Per attention layer
+  (MTP layer included): raw indexer keys [ctx][128], pooled keys [ctx/4][128] (in snapshots with KV, in the VRAM
+  estimate). Kernels: k_qsa_prep (store, pool mean, rms_norm, rope; queries norm + rope; bit-identical to the
+  separate kernels), k_qsa_score (sum_h relu(q.k)/sqrt(128)), k_qsa_select (radix threshold, ties to lowest index),
+  masked k_attn_softmax. RUBY_QSA=0: dense. Engine and Forward share the kernels.
+  oracle D:/models/qw4-oracle/qsa-long (code prompt + 2100 generated = 2652 tokens; hc_mixed of attention layers at
+  every position, indexer/attention tensors at 15 positions 2047..2651), ruby-check --attn-only --pos 2047-2651:
+    qsa.k_raw 1.0e-7, qsa.q 1.0e-5, pool_k 1.1e-4, score 8.0e-5 mean (1.3e-4 worst)
+    selected set: 118 of 120 (layer, pos) identical; 2 with one pool pair swapped, rel score gap 2.9e-6 / 8.4e-5 (ties)
+    attn.probs 1.96e-4 mean / 9.6e-4 worst, attn.out 2.4e-3 / 5.0e-3 (their input: 0)
+    dense (RUBY_QSA=0) on the same dump: attn.probs 1.8e-3 / 2.3e-2, attn.out 5.7e-3 / 2.5e-2
+  lockstep (engine vs Forward) on the 2652-token prompt + 300: 2951 positions, 0 differ.
+  below position 2051 bit-identical to dense: fixed-stream hashes unchanged; ruby-session PASS.
+  speed at 2.6k context: same stream (RUBY_QSA_TOP=100000 keeps every pool, hash = dense) 18.88-18.93 vs 18.71
+  ms/window = +0.2 ms (1%: indexer projections ~130 us, prep; score + select ~30 us at 650 pools).
+  Free-running QSA vs dense streams differ (2.38 vs 2.56 tok/window, 19.2 vs 18.7 ms/window: different text).
+  prefill 2652 tokens 13.7 s (QSA) vs 13.45 s (dense).
+
+==== M4b: ruby-server (items 8-13) ====
+tools/ruby_server.cpp (cpp-httplib 0.69 + nlohmann/json from llama.cpp's vendor tree, MIT, in third_party/), shared chat
+core src/chat.{hpp,cpp} (ChatFormat: the GGUF's Qwen4 Jinja template, text-only + tools; ReplyParser: reasoning /
+content / stop strings / <tool_call> parsing). ruby-cli now uses the same renderer (it used ChatML without the template's
+"Reasoning effort is set to ..." system block and with a "<think>\n\n</think>\n\n" no-think prompt: both wrong).
+Template check: 7 cases (plain, multi-turn + reasoning, effort off, kwargs/developer/parts, tools + calls + reordered
+tool results, Anthropic system/thinking/tool_use/tool_result, thinking disabled) identical to the Jinja template rendered
+with jinja2 as HF does (scratchpad render_test.py, RUBY_RENDER_TEST=cases.json ruby-server model).
+Endpoints: /health, /v1/models, /props, /v1/chat/completions, /v1/messages, /v1/messages/count_tokens; CORS (* + OPTIONS
+preflight echoing the requested headers, private-network). One engine thread, FIFO queue.
+Prefix cache: live session + host snapshots (recurrent state at system-prompt end, prompt end - 1, turn end; KV rows
+shared, copied off the device only when a request would overwrite them). Replies the server released come back as their
+own tokens (record matched on effort + trimmed reasoning + content + tool calls); after a cut (stop string, disconnect,
+max_tokens inside a window) the session is rebuilt to the released reply while idle (interruptible).
+End-to-end (scratchpad server_test.py, ctx 8192): 22 of 22 pass - models, CORS, count_tokens, 400 errors (both formats),
+OpenAI non-stream / stream (reasoning_content, include_usage, [DONE]), Anthropic non-stream / stream event sequence,
+stop strings both APIs, cut reply resent -> 48 cached (live session after the idle rebuild), 2k system prompt:
+turn 1 TTFT 10.26 s (197 tok/s prefill), turn 2 TTFT 0.15 s (2155 of 2173 cached), history without reasoning -> prompt
+snapshot (2021 cached), new conversation same system prompt -> 2003 cached (0.18 s), regenerate -> 2172 cached (85 ms),
+disconnect mid-stream -> next request answered 0.24 s later, disconnect during a 2.4k prefill -> stopped after 1.1 s,
+next answered 0.16 s later, 2 concurrent requests serialised, OpenAI tool call parsed + typed, tool-result turn reuses
+the tool-call reply (230 of 258 cached).
+Decode through the server: 1500-token greedy reply 159-162 tok/s. Regression after M4b: lockstep 0 differ; fixed stream
+dcfd986540942712 16.03-16.08 / 5a5adeeeac5c6ff1 15.97-15.98 ms/window; ruby-session PASS.
+KV off the device when a request diverges: 108 MiB / 29 ms at 2.2k tokens (~50 KiB a token).

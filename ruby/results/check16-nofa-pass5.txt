@@ -1,0 +1,75 @@
+﻿pos 4 done
+pos 5 done
+pos 6 done
+pos 7 done
+pos 8 done
+pos 9 done
+pos 10 done
+pos 11 done
+pos 12 done
+pos 13 done
+pos 14 done
+pos 15 done
+
+check                             n       mean      worst  worst at
+embed                            16   0.00e+00   0.00e+00  L-1 p15
+ple.embd                         16   0.00e+00   0.00e+00  L-1 p15
+gdn.qkv                         480   0.00e+00   0.00e+00  L38 p15
+gdn.z                           480   0.00e+00   0.00e+00  L38 p15
+gdn.beta_alpha                  480   7.87e-08   1.80e-07  L36 p0
+gdn.beta                        480   5.17e-08   8.79e-08  L12 p6
+gdn.gate                        480   3.14e-07   3.73e-06  L24 p7
+gdn.conv                        480   0.00e+00   0.00e+00  L38 p15
+gdn.q                           480   6.90e-08   9.96e-08  L34 p6
+gdn.k                           480   6.92e-08   9.58e-08  L17 p6
+gdn.core                        480   2.64e-07   7.47e-07  L17 p15
+gdn.gated_norm                  480   2.79e-07   6.36e-07  L4 p7
+gdn.out                         480   1.31e-05   1.02e-03  L17 p14
+gdn.out(their input)            480   0.00e+00   0.00e+00  L38 p15
+hc_attn.hc_norm                 640   6.10e-08   4.26e-07  L1 p14
+hc_attn.hc_inject               640   2.53e-07   8.46e-05  L15 p6
+hc_attn.hc_gate                 640   2.27e-06   1.14e-03  L20 p1
+hc_attn.hc_mixed                640   1.40e-06   7.14e-04  L20 p1
+hc_attn.combine                 640   1.56e-08   2.42e-07  L0 p6
+hc_ffn.hc_norm                  640   5.86e-08   1.56e-07  L34 p11
+hc_ffn.hc_inject                640   2.65e-07   3.06e-05  L33 p4
+hc_ffn.hc_gate                  640   8.92e-06   1.40e-03  L4 p2
+hc_ffn.hc_mixed                 640   8.43e-06   1.67e-03  L4 p2
+router.logits                   640   5.27e-08   6.30e-08  L6 p6
+router.probs                    640   2.72e-07   3.62e-07  L20 p1
+router.topk_set_mismatch        640          0    (count)  
+router.topk_order_diff          640          0    (count)  
+router.weights                  640   2.07e-07   4.60e-07  L26 p11
+moe.gate                        640   8.22e-08   9.45e-08  L1 p1
+moe.up                          640   9.02e-08   1.02e-07  L1 p4
+moe.swiglu                      640   1.40e-07   1.99e-07  L7 p0
+moe.down                        640   5.60e-06   1.10e-03  L14 p10
+moe.out                         640   5.03e-06   9.16e-04  L14 p10
+shexp.gate                      640   0.00e+00   0.00e+00  L39 p15
+shexp.up                        640   0.00e+00   0.00e+00  L39 p15
+shexp.down                      640   2.17e-06   9.92e-04  L34 p4
+shexp.down(their input)         640   0.00e+00   0.00e+00  L39 p15
+shexp.gate_logit                640   3.19e-08   2.17e-07  L37 p15
+ffn.out                         640   4.81e-06   6.85e-04  L20 p15
+hc_ffn.combine                  640   9.32e-09   1.69e-07  L0 p15
+ple.gate                         16   6.70e-07   1.14e-06  L1 p13
+ple.gated                        16   6.84e-07   1.15e-06  L1 p13
+ple.conv_out                     16   3.54e-07   8.00e-07  L1 p8
+attn.q_full                     160   0.00e+00   0.00e+00  L39 p15
+attn.q_norm                     160   5.77e-08   8.64e-08  L35 p4
+attn.k                          160   1.01e-07   1.33e-07  L35 p9
+attn.v                          160   9.68e-08   1.78e-07  L31 p1
+attn.k_norm                     160   1.19e-07   1.76e-07  L35 p9
+attn.q_rope                     160   1.20e-07   3.05e-07  L11 p15
+attn.k_rope                     160   1.33e-07   1.86e-07  L3 p13
+attn.probs                      160   2.64e-06   1.86e-05  L19 p4
+attn.core                       160   1.17e-05   2.02e-04  L35 p4
+attn.gate                       160   4.78e-08   6.97e-08  L27 p3
+attn.gated                      160   1.12e-05   2.81e-04  L35 p4
+attn.out                        160   1.35e-04   1.68e-03  L35 p4
+attn.out(their input)           160   0.00e+00   0.00e+00  L39 p15
+head.hc_norm                     16   5.86e-08   8.49e-08  L-1 p15
+head.hc_gate                     16   1.28e-07   2.30e-07  L-1 p15
+head.result_norm                 16   6.47e-08   8.33e-08  L-1 p8
+head.logits                      16   0.00e+00   0.00e+00  L-1 p15
+head.argmax_diff                 16          0    (count)  

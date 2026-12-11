@@ -1,0 +1,32 @@
+host   n= 350 args=256 fork   host      5.5 us  ( 0.02 us/node)  gpu    201.7 us  wall    207.1 us
+hostK  n= 350 args=256 fork   host      9.2 us  ( 0.03 us/node)  gpu    190.0 us  wall    190.3 us
+patch  n= 350 args=256 fork   setparams    109.1 us  then launch     14.6 us  gpu    213.0 us
+while  n= 350 args=256 fork   host      7.7 us once for K=30  gpu    178.7 us/round  wall    178.9 us/round  (counter left 0)
+host   n= 350 args=  8 fork   host      5.4 us  ( 0.02 us/node)  gpu    225.5 us  wall    231.5 us
+hostK  n= 350 args=  8 fork   host      8.4 us  ( 0.02 us/node)  gpu    216.4 us  wall    216.6 us
+patch  n= 350 args=  8 fork   setparams     77.6 us  then launch     14.3 us  gpu    244.9 us
+while  n= 350 args=  8 fork   host      6.4 us once for K=30  gpu    204.8 us/round  wall    205.0 us/round  (counter left 0)
+host   n= 350 args=256 chain  host    151.6 us  ( 0.43 us/node)  gpu    284.7 us  wall    306.7 us
+hostK  n= 350 args=256 chain  host    224.5 us  ( 0.64 us/node)  gpu    284.6 us  wall    285.5 us
+patch  n= 350 args=256 chain  setparams    114.9 us  then launch    158.2 us  gpu    287.7 us
+while  n= 350 args=256 chain  host     32.5 us once for K=30  gpu    222.5 us/round  wall    223.2 us/round  (counter left 0)
+host   n= 350 args=  8 chain  host     78.7 us  ( 0.22 us/node)  gpu    299.8 us  wall    314.3 us
+hostK  n= 350 args=  8 chain  host    210.3 us  ( 0.60 us/node)  gpu    301.2 us  wall    301.6 us
+patch  n= 350 args=  8 chain  setparams     74.5 us  then launch     56.0 us  gpu    307.1 us
+while  n= 350 args=  8 chain  host     11.4 us once for K=30  gpu    261.4 us/round  wall    261.6 us/round  (counter left 0)
+host   n=1400 args=256 fork   host      5.6 us  ( 0.00 us/node)  gpu    695.7 us  wall    701.2 us
+hostK  n=1400 args=256 fork   host      9.0 us  ( 0.01 us/node)  gpu    685.4 us  wall    686.1 us
+patch  n=1400 args=256 fork   setparams    412.2 us  then launch     54.4 us  gpu    763.7 us
+while  n=1400 args=256 fork   host     31.2 us once for K=30  gpu    674.6 us/round  wall    674.8 us/round  (counter left 0)
+host   n=1400 args=  8 fork   host      7.0 us  ( 0.01 us/node)  gpu    810.9 us  wall    826.7 us
+hostK  n=1400 args=  8 fork   host      8.1 us  ( 0.01 us/node)  gpu    804.4 us  wall    804.6 us
+patch  n=1400 args=  8 fork   setparams    315.4 us  then launch     54.7 us  gpu    871.5 us
+while  n=1400 args=  8 fork   host     15.5 us once for K=30  gpu    784.0 us/round  wall    784.4 us/round  (counter left 0)
+host   n=1400 args=256 chain  host    903.5 us  ( 0.65 us/node)  gpu   1110.9 us  wall   1125.8 us
+hostK  n=1400 args=256 chain  host   1149.2 us  ( 0.82 us/node)  gpu   1120.9 us  wall   1121.1 us
+patch  n=1400 args=256 chain  setparams    415.4 us  then launch   1223.7 us  gpu   1132.5 us
+while  n=1400 args=256 chain  host     12.6 us once for K=30  gpu    803.8 us/round  wall    804.0 us/round  (counter left 0)
+host   n=1400 args=  8 chain  host   1005.2 us  ( 0.72 us/node)  gpu   1118.1 us  wall   1127.9 us
+hostK  n=1400 args=  8 chain  host   1111.3 us  ( 0.79 us/node)  gpu   1101.8 us  wall   1102.1 us
+patch  n=1400 args=  8 chain  setparams    303.0 us  then launch   1031.0 us  gpu   1154.0 us
+while  n=1400 args=  8 chain  host     12.3 us once for K=30  gpu    942.0 us/round  wall    942.4 us/round  (counter left 0)

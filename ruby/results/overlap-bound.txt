@@ -1,0 +1,33 @@
+#### bound A: same budget plan, CPU instant
+CPU cost (measured, 6 threads, fast kernels, unpinned): fixed 10 + 62 us a row on average over layers
+
+policy   filler threads |  exp p50  exp p90  exp p99  exp max |   CPU p50   CPU p99 |  round ms   base ms   cost ms  >100us
+strata    55 us       6 |      2.0      2.0      2.0     13.3 |      0.0us      0.1us |     2.636     2.230     0.586       0
+budget    55 us       6 |      2.0      2.0      2.0      8.2 |      0.0us      0.1us |     2.636     2.229     0.652       0
+budget    55 us       6 |      2.0      2.0      2.0      5.1 |      0.0us      0.1us |     2.649     2.229     0.660       0
+strata   105 us       6 |      2.0      2.0      2.0     14.3 |      0.0us      0.1us |     4.575     4.239     0.419       0
+budget   105 us       6 |      2.0      2.0      2.0     14.3 |      0.0us      0.1us |     4.503     4.238     0.379       0
+budget   105 us       6 |      2.0      2.0      2.0     14.3 |      0.0us      0.1us |     4.483     4.238     0.371       0
+strata   200 us       6 |      2.0      2.0      2.0     15.4 |      0.0us      0.1us |     8.386     8.056     0.360       0
+budget   200 us       6 |      2.0      2.0      2.0      5.1 |      0.0us      0.1us |     8.252     8.056     0.236       0
+budget   200 us       6 |      2.0      2.0      2.0      2.0 |      0.0us      0.1us |     8.249     8.055     0.233       0
+#### bound B: budget told the CPU is ~free (all misses to CPU), CPU instant
+CPU cost (measured, 6 threads, fast kernels, unpinned): fixed 11 + 68 us a row on average over layers
+
+policy   filler threads |  exp p50  exp p90  exp p99  exp max |   CPU p50   CPU p99 |  round ms   base ms   cost ms  >100us
+strata    55 us       6 |      2.0      2.0      2.0     14.3 |      0.0us      0.1us |     2.641     2.230     0.589       0
+budget    55 us       6 |      2.0      2.0      2.0     13.3 |      0.0us      0.1us |     2.485     2.229     0.269       0
+budget    55 us       6 |      2.0      2.0      2.0     14.3 |      0.0us      0.1us |     2.495     2.229     0.276       0
+strata   105 us       6 |      2.0      2.0      2.0    299.0 |      0.0us      0.1us |     4.575     4.239     0.421       1
+budget   105 us       6 |      2.0      2.0      2.0     14.3 |      0.0us      0.1us |     4.477     4.237     0.251       0
+budget   105 us       6 |      2.0      2.0      2.0      4.1 |      0.0us      0.1us |     4.473     4.239     0.250       0
+strata   200 us       6 |      2.0      2.0      2.0     19.5 |      0.0us      0.1us |     8.404     8.052     0.365       0
+budget   200 us       6 |      2.0      2.0      2.0     11.3 |      0.0us      0.1us |     8.262     8.056     0.228       0
+budget   200 us       6 |      2.0      2.0      2.0     13.3 |      0.0us      0.1us |     8.263     8.055     0.234       0
+#### for scale: budget planned as ~free, real CPU
+CPU cost (measured, 6 threads, fast kernels, unpinned): fixed 14 + 67 us a row on average over layers
+
+policy   filler threads |  exp p50  exp p90  exp p99  exp max |   CPU p50   CPU p99 |  round ms   base ms   cost ms  >100us
+strata   105 us       6 |      2.0     54.3    140.3    287.7 |     82.0us    333.2us |     4.870     4.239     0.840     203
+budget   105 us       6 |     30.7    280.6    587.8   1127.4 |    145.8us    735.7us |     4.721     4.239     1.058     586
+budget   105 us       6 |     32.8    289.8    697.3   1088.5 |    148.7us    854.6us |     4.714     4.237     1.133     602

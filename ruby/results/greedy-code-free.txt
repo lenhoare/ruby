@@ -1,0 +1,12 @@
+qwen4exp: vocab 248320, embd 2048, 40 layers (30 GDN, 10 attention) + 1 MTP; attention 16/2 heads x 256, rope 64 dims base 1e+07; MoE 8 of 256 x 512 + shared 512; HC 4 x lr 256; GDN k 16 / v 32 heads x 128, conv 4; QSA top 2048; PLE layer 1, 16 heads x 128
+weights: 1.81 GiB in VRAM (0.5 s); expert arena 7.20 GiB: 6541 / 10240 trunk experts, 0 / 256 MTP (1.6 s)
+reading D:/models/qw4-oracle/code/dump.bin ...
+pos 1/552  0.12 s/tokenpos 17/552  0.08 s/tokenpos 33/552  0.08 s/token
+
+free greedy run, numerics llama, 552 positions (40 prompt)
+  pos 41: ruby 310 (19.9907) vs llama.cpp 264; llama.cpp's top-2 264/310 gap 0.0449, ruby's gap 0.7279 -> REAL DIFFERENCE
+argmax judged at 3 positions: 0 near-ties (gap <= 0.01), 1 real differences
+free greedy: identical for 2 generated tokens, first divergence at pos 41
+logits at 10 dumped positions: mean rel 8.07e-02, worst 2.54e-01
+router top-8 set differs in 83 of 400 (layer, position) at the dumped positions
+experts: 13440 routed, 4882 staged from host (not resident)

@@ -1,0 +1,251 @@
+strata: sm_86 (Ampere): 20 speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PF_FUSED_KQ HC_UPMIX Q80_ROWS1 EXP_MODE PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR ADAPT_FETCH
+device: NVIDIA GeForce RTX 3060, 28 SMs, L2 2304 KiB
+strata defaults for sm_86: 20 switches set
+device-to-device copy: 329.8 GB/s (read + write); %peak below is against 360 GB/s
+ggml backend: CUDA0 (NVIDIA GeForce RTX 3060)
+
+== hc: hyper-connection read, 3 tokens, Q8_0 (cold)
+strata fused_gr_supported(2048, 4, 256) = 1
+tensor pair                | strata us   %pk      err |   ruby us   %pk      err |     x
+blk.0.hc_attn_             |      36.9   34%  3.8e-03 |      32.0   39%  1.4e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.0.hc_ffn_              |      36.9   34%  7.3e-03 |      32.0   39%  2.8e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.1.hc_attn_             |      36.8   34%  7.4e-03 |      32.1   39%  4.0e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.5 rhc_up2 13.6
+blk.1.hc_ffn_              |      37.0   34%  7.6e-03 |      32.0   39%  1.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.6
+         rhc_down 18.5 rhc_up2 13.6
+blk.2.hc_attn_             |      36.8   34%  5.2e-03 |      32.0   39%  1.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.5 rhc_up2 13.5
+blk.2.hc_ffn_              |      36.9   34%  5.5e-03 |      31.9   39%  1.7e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.5 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.3.hc_attn_             |      36.8   34%  4.0e-03 |      31.9   39%  2.1e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.5
+blk.3.hc_ffn_              |      36.9   34%  9.3e-03 |      31.9   39%  1.3e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.6
+blk.4.hc_attn_             |      36.9   34%  9.0e-03 |      32.0   39%  2.0e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.4.hc_ffn_              |      36.7   34%  1.1e-02 |      32.0   39%  1.9e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.3
+         rhc_down 18.5 rhc_up2 13.5
+blk.5.hc_attn_             |      36.9   34%  6.1e-03 |      31.9   39%  1.7e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.5.hc_ffn_              |      36.8   34%  5.6e-03 |      31.9   39%  1.5e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.6.hc_attn_             |      37.0   34%  7.7e-03 |      31.9   39%  3.1e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.5 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.3 rhc_up2 13.6
+blk.6.hc_ffn_              |      36.8   34%  6.9e-03 |      32.0   39%  2.0e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.7.hc_attn_             |      36.8   34%  5.1e-03 |      31.9   39%  2.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.7.hc_ffn_              |      36.9   34%  4.8e-03 |      31.9   39%  1.4e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.6
+blk.8.hc_attn_             |      36.8   34%  8.9e-03 |      31.9   39%  2.0e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.5
+blk.8.hc_ffn_              |      36.8   34%  5.5e-03 |      31.9   39%  1.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.9.hc_attn_             |      36.9   34%  4.4e-03 |      32.0   39%  2.9e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.9.hc_ffn_              |      36.8   34%  3.1e-03 |      31.9   39%  1.2e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.6
+blk.10.hc_attn_            |      36.9   34%  9.6e-03 |      32.0   39%  2.2e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.10.hc_ffn_             |      36.8   34%  5.6e-03 |      32.0   39%  1.1e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.7
+blk.11.hc_attn_            |      36.7   34%  3.5e-03 |      31.9   39%  2.0e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.11.hc_ffn_             |      36.9   34%  5.0e-03 |      32.1   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.5 rhc_up2 13.7
+blk.12.hc_attn_            |      36.7   34%  7.4e-03 |      31.9   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.3
+         rhc_down 18.4 rhc_up2 13.5
+blk.12.hc_ffn_             |      36.9   34%  7.3e-03 |      31.9   39%  1.5e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.13.hc_attn_            |      36.8   34%  1.6e-02 |      31.9   39%  1.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.13.hc_ffn_             |      36.9   34%  8.5e-03 |      32.0   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.14.hc_attn_            |      36.9   34%  1.9e-02 |      32.0   39%  1.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.14.hc_ffn_             |      36.9   34%  6.4e-03 |      31.8   39%  1.5e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.4
+blk.15.hc_attn_            |      36.8   34%  3.7e-03 |      31.9   39%  2.1e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.5 rhc_up2 13.5
+blk.15.hc_ffn_             |      37.0   34%  4.4e-03 |      31.9   39%  1.7e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.6
+         rhc_down 18.4 rhc_up2 13.5
+blk.16.hc_attn_            |      36.9   34%  9.2e-03 |      31.9   39%  2.8e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.3 rhc_up2 13.6
+blk.16.hc_ffn_             |      36.8   34%  7.8e-03 |      32.0   39%  1.0e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.17.hc_attn_            |      36.9   34%  4.9e-03 |      32.0   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.5 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.17.hc_ffn_             |      36.8   34%  5.4e-03 |      32.0   39%  3.3e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.18.hc_attn_            |      36.8   34%  6.4e-03 |      32.0   39%  1.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.18.hc_ffn_             |      36.8   34%  7.4e-03 |      32.0   39%  4.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.19.hc_attn_            |      36.9   34%  7.0e-03 |      32.1   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.5 rhc_up2 13.6
+blk.19.hc_ffn_             |      36.8   34%  4.5e-03 |      31.9   39%  1.9e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.20.hc_attn_            |      36.8   34%  4.1e-03 |      32.0   39%  1.9e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.20.hc_ffn_             |      36.8   34%  5.9e-03 |      31.9   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.3 rhc_up2 13.6
+blk.21.hc_attn_            |      36.9   34%  3.2e-03 |      31.8   39%  1.6e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.3 rhc_up2 13.5
+blk.21.hc_ffn_             |      36.9   34%  7.8e-03 |      32.1   39%  1.3e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.7
+blk.22.hc_attn_            |      37.0   34%  5.1e-03 |      32.0   39%  1.6e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.6
+         rhc_down 18.4 rhc_up2 13.6
+blk.22.hc_ffn_             |      36.9   34%  2.4e-02 |      32.0   39%  2.2e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.23.hc_attn_            |      36.8   34%  4.7e-03 |      32.0   39%  1.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.23.hc_ffn_             |      36.8   34%  7.8e-03 |      32.0   39%  1.5e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.3 rhc_up2 13.6
+blk.24.hc_attn_            |      36.8   34%  1.1e-02 |      31.9   39%  2.0e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.5
+blk.24.hc_ffn_             |      36.9   34%  8.1e-03 |      31.9   39%  2.5e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.25.hc_attn_            |      36.9   34%  4.4e-03 |      32.0   39%  1.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.25.hc_ffn_             |      37.0   34%  1.2e-02 |      32.0   39%  2.9e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.6
+         rhc_down 18.3 rhc_up2 13.6
+blk.26.hc_attn_            |      37.0   34%  3.5e-03 |      31.9   39%  2.6e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.26.hc_ffn_             |      36.8   34%  2.1e-02 |      32.0   39%  1.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.27.hc_attn_            |      36.9   34%  5.8e-03 |      31.9   39%  2.0e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.5 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.27.hc_ffn_             |      37.1   34%  1.0e-02 |      31.9   39%  2.7e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.5 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.28.hc_attn_            |      37.0   34%  4.1e-03 |      31.9   39%  1.5e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.6
+         rhc_down 18.4 rhc_up2 13.5
+blk.28.hc_ffn_             |      36.9   34%  8.4e-03 |      32.0   39%  1.3e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.29.hc_attn_            |      36.8   34%  5.9e-03 |      32.0   39%  1.7e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.29.hc_ffn_             |      36.9   34%  8.8e-03 |      32.0   39%  1.4e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.30.hc_attn_            |      36.9   34%  7.9e-03 |      31.9   39%  2.4e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.30.hc_ffn_             |      36.8   34%  8.7e-03 |      32.0   39%  1.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.7
+blk.31.hc_attn_            |      36.9   34%  6.2e-03 |      32.0   39%  1.9e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.31.hc_ffn_             |      36.9   34%  9.8e-03 |      32.0   39%  2.2e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.32.hc_attn_            |      36.7   34%  1.0e-02 |      31.9   39%  2.2e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.6
+blk.32.hc_ffn_             |      36.9   34%  7.4e-03 |      31.9   39%  1.8e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.33.hc_attn_            |      36.9   34%  5.6e-03 |      32.1   39%  2.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.7
+blk.33.hc_ffn_             |      36.8   34%  7.8e-03 |      31.9   39%  1.5e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.6
+blk.34.hc_attn_            |      36.8   34%  4.4e-03 |      31.8   39%  1.8e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.3 rhc_up2 13.6
+blk.34.hc_ffn_             |      36.9   34%  8.0e-03 |      31.9   39%  2.7e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.3 rhc_up2 13.6
+blk.35.hc_attn_            |      36.9   34%  4.2e-03 |      31.9   39%  1.9e-07 | x1.16   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.35.hc_ffn_             |      36.8   34%  6.2e-03 |      32.0   39%  1.4e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.5 rhc_up2 13.6
+blk.36.hc_attn_            |      36.9   34%  7.2e-03 |      31.9   39%  1.5e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.5
+blk.36.hc_ffn_             |      36.7   34%  1.4e-02 |      31.9   39%  2.1e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.37.hc_attn_            |      36.9   34%  9.3e-03 |      31.9   39%  2.1e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.5
+         rhc_down 18.4 rhc_up2 13.6
+blk.37.hc_ffn_             |      36.8   34%  2.1e-02 |      32.0   39%  2.2e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.3 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+blk.38.hc_attn_            |      36.8   34%  6.3e-03 |      31.9   39%  4.4e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.5
+blk.38.hc_ffn_             |      36.8   34%  1.3e-02 |      32.1   39%  3.7e-07 | x1.14   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.5 rhc_up2 13.6
+blk.39.hc_attn_            |      36.8   34%  8.8e-03 |      32.1   39%  1.1e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.7
+blk.39.hc_ffn_             |      36.8   34%  5.6e-03 |      32.0   39%  2.8e-07 | x1.15   gr_down_q8_fast_kernel<3>+gr_up_q8_tc_kernel<3>
+         gr_down_q8_fast_kernel<3> 18.4 gr_up_q8_tc_kernel<3> 18.4
+         rhc_down 18.4 rhc_up2 13.6
+
+mean per read: strata 36.9 us, ruby 32.0 us (x1.15); x80 reads a round: strata 2.95 ms, ruby 2.56 ms; floor 1.01 ms

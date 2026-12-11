@@ -1,0 +1,18 @@
+NVIDIA GeForce RTX 3060 (WDDM); 100 rounds x 40 layers, 0.90 CPU experts a layer on average (3498 MiB of experts in RAM); PCIe stream 0 MB a round
+
+ filler threads |  exp p50  exp p90  exp p99  exp max |   CPU p50   CPU p99 |  round ms   base ms   cost ms  stalls
+  100 us       4 |     59.4    231.4    551.9    989.2 |    160.1us    653.2us |     6.445     4.033     2.412     767
+  200 us       4 |      2.0    118.8    402.4    885.8 |    146.4us    625.0us |     9.027     8.058     0.969     304
+  300 us       4 |      2.0     28.7    324.6    642.0 |    159.8us    628.2us |    12.532    12.029     0.503     140
+  450 us       4 |      2.0      2.0    157.7    492.5 |    158.8us    613.4us |    18.311    18.053     0.258      33
+  100 us       6 |     15.4    146.4    324.6    826.4 |    115.2us    448.8us |     5.396     4.038     1.358     459
+  200 us       6 |      2.0     42.0    236.5    452.6 |    115.0us    439.1us |     8.560     8.057     0.503     114
+  300 us       6 |      2.0      2.0    128.0    363.5 |    114.7us    451.2us |    12.343    12.033     0.310      38
+  450 us       6 |      1.0      2.0      2.0    166.9 |    115.9us    457.4us |    18.280    18.052     0.228       3
+
+== with the 21 MB/round PCIe expert stream
+NVIDIA GeForce RTX 3060 (WDDM); 100 rounds x 40 layers, 0.90 CPU experts a layer on average (3498 MiB of experts in RAM); PCIe stream 21 MB a round
+
+ filler threads |  exp p50  exp p90  exp p99  exp max |   CPU p50   CPU p99 |  round ms   base ms   cost ms  stalls
+  200 us       6 |      2.0     53.2    285.7    439.3 |    128.3us    487.8us |     8.703     8.077     0.626     131
+  450 us       6 |      2.0      2.0      5.1    159.7 |    113.8us    459.1us |    18.319    18.077     0.242       4

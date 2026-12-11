@@ -1,0 +1,14 @@
+ruby-spec / ruby-mtpcheck, 2026-12-10 (reference kernels, Numerics::Llama, 6 CPU threads, default placement)
+
+MTP head vs llama.cpp (ruby-oracle --mtp, D:/models/qw4-oracle/mtp16: Fibonacci prompt, 15 + 48 tokens)
+  llama.cpp's own MTP top-1 == trunk greedy token: 39 / 49 generated positions (80%)
+  ruby MTP, trunk h teacher-forced from llama.cpp: top-1 63 / 63 equal
+    mtp_hnorm rel <= 8e-8, mtp_enorm 0, mtp_eh_proj 2-5e-4, attn_output-40 2e-3..1.1e-2, ffn_out-40 2e-3..8e-3,
+    h_nextn-40 3-4e-3, mtp_logits 5-9e-3 (cos >= 0.99988)
+  ruby MTP chained on ruby's own trunk h: 61 / 63 (trunk h drift rel 1e-2..2.6e-1 = the known Q8 chaotic floor)
+
+Speculative greedy, verify window W with deferred-commit rollback, vs plain step() greedy (bit-exact check)
+  Fibonacci prompt, 48 tokens, W=3: 18 rounds, 2.667 tok/round (1:2 2:2 3:14); tokens EQUAL, 0 logits differ
+  code.ids (benchmark), 512 tokens:
+    W=3: 212 rounds, 2.420 tok/round (1:43 2:37 3:132); tokens EQUAL, 0 positions with differing logits
+    W=4: 184 rounds, 2.793 tok/round (1:40 2:40 3:22 4:82); tokens EQUAL, 0 positions with differing logits

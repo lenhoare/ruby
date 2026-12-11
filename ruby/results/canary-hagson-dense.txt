@@ -1,0 +1,53 @@
+strata: sm_86 (Ampere): 20 speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PF_FUSED_KQ HC_UPMIX Q80_ROWS1 EXP_MODE PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR ADAPT_FETCH
+[case blk.0.attn_qkv_gate.weight q4_K 2048x12288]
+device: NVIDIA GeForce RTX 3060, 28 SMs, L2 2304 KiB
+strata defaults for sm_86: 20 switches set
+device-to-device copy: 333.2 GB/s (read + write); %peak below is against 360 GB/s
+ggml backend: CUDA0 (NVIDIA GeForce RTX 3060)
+
+== dense mat-vec (us per call = GPU kernel time; GB/s = weight bytes / main kernel time)
+tensor                                       type          K xN            MB  T impl         mode   main us     GB/s  %peak   aux      err  kernels
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  1 llama.cpp    cold     56.85    249.0    69%   2.0  8.5e-03  mul_mat_vec_q
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  1 llama.cpp    warm     54.51    259.7    72%   2.0  8.5e-03  mul_mat_vec_q
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  1 strata       cold     49.69    284.9    79%   1.7  8.5e-03  native_q4_k_mmvq_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  1 strata       warm     47.85    295.8    82%   1.8  8.5e-03  native_q4_k_mmvq_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  3 llama.cpp    cold     63.84    221.7    62%   2.1  5.6e-03  mul_mat_vec_q
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  3 llama.cpp    warm     62.82    225.3    63%   2.0  5.6e-03  mul_mat_vec_q
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  3 strata       cold     66.06    214.3    60%   1.9  5.6e-03  b6_mmvq_rows_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  3 strata       warm     64.81    218.4    61%   1.8  5.6e-03  b6_mmvq_rows_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  3 strata-il    cold     61.19    231.4    64%   2.0  5.6e-03  native_mmvq_il_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  3 strata-il    warm     59.34    238.6    66%   1.9  5.6e-03  native_mmvq_il_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  5 llama.cpp    cold     50.56    280.0    78%   2.3  6.8e-03  mul_mat_q_few
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  5 llama.cpp    warm     46.43    304.9    85%   2.1  6.8e-03  mul_mat_q_few
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  5 strata       cold    106.24    133.2    37%   2.0  7.0e-03  b6_mmvq_rows_kernel
+blk.0.attn_qkv_gate.weight                   q4_K       2048 x12288     14.16  5 strata       warm    105.49    134.2    37%   1.9  7.0e-03  b6_mmvq_rows_kernel
+[case blk.18.attn_qkv_gate.weight q5_K 2048x12288]
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  1 llama.cpp    cold     57.64    300.2    83%   2.0  6.3e-03  mul_mat_vec_q
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  1 llama.cpp    warm     54.41    318.0    88%   1.9  6.3e-03  mul_mat_vec_q
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  1 strata       cold     56.28    307.4    85%   1.7  6.3e-03  native_q5_k_mmvq_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  1 strata       warm     53.36    324.2    90%   1.7  6.3e-03  native_q5_k_mmvq_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  3 llama.cpp    cold     59.99    288.4    80%   2.2  5.7e-03  mul_mat_q_few
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  3 llama.cpp    warm     57.13    302.8    84%   2.1  5.7e-03  mul_mat_q_few
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  3 strata       cold     74.89    231.0    64%   1.9  5.6e-03  b6_mmvq_rows_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  3 strata       warm     73.03    236.9    66%   1.8  5.6e-03  b6_mmvq_rows_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  3 strata-il    cold     68.12    254.0    71%   2.0  5.6e-03  native_mmvq_il_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  3 strata-il    warm     65.91    262.5    73%   1.9  5.6e-03  native_mmvq_il_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  5 llama.cpp    cold     59.88    288.9    80%   2.3  8.6e-03  mul_mat_q_few
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  5 llama.cpp    warm     55.81    310.0    86%   2.1  8.6e-03  mul_mat_q_few
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  5 strata       cold    109.51    158.0    44%   2.0  8.9e-03  b6_mmvq_rows_kernel
+blk.18.attn_qkv_gate.weight                  q5_K       2048 x12288     17.30  5 strata       warm    108.59    159.3    44%   1.9  8.9e-03  b6_mmvq_rows_kernel
+[case blk.1.attn_qkv_gate.weight iq4_xs 2048x12288]
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  1 llama.cpp    cold     45.35    294.8    82%   2.0  6.9e-03  mul_mat_vec_q
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  1 llama.cpp    warm     42.39    315.4    88%   1.9  6.9e-03  mul_mat_vec_q
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  1 strata       cold     53.38    250.4    70%   1.7  6.9e-03  native_iq4_xs_mmvq_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  1 strata       warm     50.24    266.1    74%   1.7  6.9e-03  native_iq4_xs_mmvq_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  3 llama.cpp    cold     60.67    220.3    61%   2.0  5.3e-03  mul_mat_vec_q
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  3 llama.cpp    warm     58.67    227.9    63%   2.0  5.3e-03  mul_mat_vec_q
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  3 strata       cold     78.86    169.5    47%   1.9  5.3e-03  b6_mmvq_rows_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  3 strata       warm     77.59    172.3    48%   1.8  5.3e-03  b6_mmvq_rows_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  3 strata-il    cold     51.54    259.4    72%   2.1  5.3e-03  native_mmvq_il_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  3 strata-il    warm     49.97    267.6    74%   1.9  5.3e-03  native_mmvq_il_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  5 llama.cpp    cold     66.96    199.7    55%   2.2  6.2e-03  mul_mat_vec_q
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  5 llama.cpp    warm     67.01    199.5    55%   2.1  6.2e-03  mul_mat_vec_q
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  5 strata       cold    107.32    124.6    35%   2.0  6.2e-03  b6_mmvq_rows_kernel
+blk.1.attn_qkv_gate.weight                   iq4_xs     2048 x12288     13.37  5 strata       warm    106.26    125.8    35%   1.9  6.2e-03  b6_mmvq_rows_kernel

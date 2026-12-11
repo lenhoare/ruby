@@ -1,0 +1,4 @@
+<|im_start|>user
+Write a Python module that implements an LRU cache class with get, put and a max size, plus unit tests using unittest. Only output the code.<|im_end|>
+<|im_start|>assistant
+<think>

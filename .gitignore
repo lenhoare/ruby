@@ -1,0 +1,17 @@
+node_modules/
+__pycache__/
+.env
+*.log
+dist/
+build/
+.claude/
+ref/
+ruby/build/
+ruby/build2/
+.venv/
+ruby/build*/
+*.sqlite
+*.nsys-rep
+*.ncu-rep
+*.pid
+!tools/step0/prof/*-stats.log

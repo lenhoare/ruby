@@ -1,0 +1,70 @@
+﻿.\build\ruby-study.exe : qwen4exp: vocab 248320, embd 2048, 40 layers (30 GDN, 10 attention) + 1 MTP; attention 16/2 
+heads x 256, rope 64 dims base 1e+07; MoE 8 of 256 x 512 + shared 512; HC 4 x lr 256; GDN k 16 / v 32 heads x 128, 
+conv 4; QSA top 2048; PLE layer 1, 16 heads x 128
+At line:3 char:1
++ .\build\ruby-study.exe $g D:/models/qw4-oracle/code-strata --ref D:/m ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (qwen4exp: vocab... 16 heads x 128:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+weights: 1.81 GiB in VRAM (0.6 s); expert arena 7.20 GiB: 6157 / 10240 trunk experts, 256 / 256 MTP (1.7 s)
+
+pos 1/552
+pos 17/552
+pos 33/552
+pos 49/552
+pos 65/552
+pos 81/552
+pos 97/552
+pos 113/552
+pos 129/552
+pos 145/552
+pos 161/552
+pos 177/552
+pos 193/552
+pos 209/552
+pos 225/552
+pos 241/552
+pos 257/552
+pos 273/552
+pos 289/552
+pos 305/552
+pos 321/552
+pos 337/552
+pos 353/552
+pos 369/552
+pos 385/552
+pos 401/552
+pos 417/552
+pos 433/552
+pos 449/552
+pos 465/552
+pos 481/552
+pos 497/552
+pos 513/552
+pos 529/552
+pos 545/552
+pos 552/552
+
+552 positions, 5 nudges of 1e-06; logits and router compared at 24 dumped positions
+reference file D:/models/qw4-oracle/code-strata/ref-float.bin: matches the reference computed now (worst log-prob difference 1.0e+09)
+
+Rule 2: ruby vs llama.cpp against the noise floor (ruby vs nudged ruby: min / median / max)
+  argmax differs                17            13 /     14 /     16   ABOVE the spread
+  logits mean rel        9.594e-02   8.987e-02 / 9.175e-02 / 1.023e-01   inside
+  router top-8 differs       26.0%        22.7% /  24.3% /  26.0%   inside
+
+Rule 3: KL(float || test) over positions 39-551, top-k (k >= 1000, tail <= 1e-04) + tail
+  (ruby's exact full-vocabulary KL differs from the estimate by at most 8.3e-06)
+  (worst at pos 532: exact 1.2454e-01, estimate 1.2453e-01; reference tail mass 1.000e-04, ruby's mass outside it 7.534e-05)
+                                  mean KL       p99 KL    top-1 =
+  llama.cpp                    6.5480e-03   9.0942e-02     96.88%   (513 positions)
+  ruby                         6.9762e-03   9.0389e-02     97.08%
+  ruby (exact, full vocab)     6.9767e-03   9.0397e-02     97.08%
+  ruby nudge 1                 7.3867e-03   1.2924e-01     96.69%
+  ruby nudge 2                 6.1249e-03   1.0223e-01     97.86%
+  ruby nudge 3                 6.2034e-03   8.3548e-02     97.27%
+  ruby nudge 4                 6.3416e-03   7.4739e-02     97.86%
+  ruby nudge 5                 6.3439e-03   1.1336e-01     97.47%
+  llama.cpp against ruby's nudge spread: mean KL inside, p99 KL inside
+  Rule 3: PASS (mean pass, p99 pass)

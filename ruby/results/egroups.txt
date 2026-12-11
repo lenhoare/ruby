@@ -1,0 +1,278 @@
+﻿kbench.bat : strata: sm_86 (Ampere): 20 speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you 
+set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same 
+text, STRATA_ADAPT_FETCH=0 turns it off): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS 
+B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PF_FUSED_KQ HC_UPMIX Q80_ROWS1 EXP_MODE 
+PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR ADAPT_FETCH
+At line:1 char:433
++ ... ev\infer\ruby; & .\kbench.bat --suite egroups --iters 20 2>&1 | Tee-O ...
++                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (strata: sm_86 (...UNR ADAPT_FETCH:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+device: NVIDIA GeForce RTX 3060, 28 SMs, L2 2304 KiB
+strata defaults for sm_86: 20 switches set
+device-to-device copy: 333.6 GB/s (read + write); %peak below is against 360 GB/s
+ggml backend: CUDA0 (NVIDIA GeForce RTX 3060)
+
+== egroups: Strata's grouped expert call, n experts per call (cold), one layer per format pair
+layer gate/up  down     tok    n |     gu us   down us  total us |    GB/s   %pk
+    0 iq2_xxs  iq3_s      1    1 |      12.8       7.7      20.5 |    48.5   13%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1    2 |      13.1      11.2      24.4 |    81.4   23%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1    4 |      21.2      17.2      38.4 |   103.2   29%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1    8 |      32.4      28.0      60.4 |   131.3   36%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1   12 |      41.6      38.8      80.5 |   147.9   41%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1   16 |      52.5      51.0     103.5 |   153.2   43%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1   20 |      62.5      62.2     124.7 |   159.0   44%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      1   24 |      72.2      73.3     145.5 |   163.5   45%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+      fit, 1 tok/expert:  gu = 10.0 + 2.63 n us (floor 1.50/expert)   down = 5.3 + 2.84 n us (floor 1.25/expert)
+
+    0 iq2_xxs  iq3_s      3    1 |      17.9       9.5      27.4 |    36.2   10%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3    2 |      18.3      14.9      33.1 |    59.8   17%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3    4 |      29.7      23.0      52.7 |    75.2   21%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3    8 |      43.3      39.6      83.0 |    95.6   27%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3   12 |      57.0      55.2     112.1 |   106.1   29%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3   16 |      73.6      73.3     146.9 |   108.0   30%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3   20 |      87.7      89.8     177.5 |   111.7   31%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    0 iq2_xxs  iq3_s      3   24 |     101.5     106.0     207.5 |   114.7   32%   native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+      fit, 3 tok/expert:  gu = 13.4 + 3.70 n us (floor 1.50/expert)   down = 6.0 + 4.18 n us (floor 1.25/expert)
+
+    1 iq1_m    iq2_xxs    1    1 |      14.2       7.0      21.2 |    34.4   10%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1    2 |      14.6       9.6      24.3 |    60.1   17%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1    4 |      22.7      14.5      37.2 |    78.3   22%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1    8 |      33.3      23.1      56.5 |   103.3   29%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1   12 |      43.5      32.4      75.9 |   115.3   32%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1   16 |      57.2      42.5      99.7 |   117.0   33%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1   20 |      68.1      51.8     119.8 |   121.7   34%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    1   24 |      78.7      60.9     139.6 |   125.4   35%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+      fit, 1 tok/expert:  gu = 10.4 + 2.86 n us (floor 1.27/expert)   down = 4.8 + 2.34 n us (floor 0.75/expert)
+
+    1 iq1_m    iq2_xxs    3    1 |      18.6       8.2      26.7 |    27.3    8%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3    2 |      19.1      13.2      32.3 |    45.1   13%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3    4 |      30.3      20.6      51.0 |    57.2   16%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3    8 |      44.1      33.6      77.7 |    75.1   21%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3   12 |      58.2      48.1     106.2 |    82.4   23%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3   16 |      76.4      64.1     140.5 |    83.0   23%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3   20 |      90.8      78.7     169.4 |    86.1   24%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    1 iq1_m    iq2_xxs    3   24 |     104.9      92.5     197.4 |    88.6   25%   native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+      fit, 3 tok/expert:  gu = 13.6 + 3.83 n us (floor 1.27/expert)   down = 5.2 + 3.65 n us (floor 0.75/expert)
+
+    2 iq2_xxs  iq2_xs     1    1 |      12.8       6.6      19.4 |    43.6   12%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1    2 |      13.0       7.9      21.0 |    80.5   22%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1    4 |      21.5      13.0      34.5 |    97.8   27%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1    8 |      32.6      21.3      53.9 |   125.3   35%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1   12 |      41.8      28.7      70.5 |   143.6   40%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1   16 |      52.7      37.2      89.9 |   150.2   42%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1   20 |      62.7      44.7     107.4 |   157.2   44%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     1   24 |      72.5      53.0     125.5 |   161.4   45%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+      fit, 1 tok/expert:  gu = 10.0 + 2.63 n us (floor 1.50/expert)   down = 4.6 + 2.02 n us (floor 0.84/expert)
+
+    2 iq2_xxs  iq2_xs     3    1 |      17.9       8.6      26.5 |    31.8    9%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3    2 |      18.2      10.7      28.9 |    58.4   16%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3    4 |      29.8      17.1      46.9 |    72.0   20%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3    8 |      43.4      30.5      74.0 |    91.2   25%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3   12 |      57.2      41.4      98.6 |   102.7   29%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3   16 |      73.8      54.4     128.2 |   105.3   29%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3   20 |      87.9      65.4     153.3 |   110.1   31%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    2 iq2_xxs  iq2_xs     3   24 |     101.8      78.4     180.2 |   112.4   31%   native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+      fit, 3 tok/expert:  gu = 13.3 + 3.72 n us (floor 1.50/expert)   down = 5.2 + 3.04 n us (floor 0.84/expert)
+
+    3 iq2_s    iq2_s      1    1 |      13.7       6.3      20.1 |    50.2   14%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1    2 |      14.2       8.2      22.4 |    90.0   25%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1    4 |      23.6      12.8      36.5 |   110.5   31%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1    8 |      37.2      21.2      58.4 |   138.0   38%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1   12 |      47.9      28.6      76.5 |   158.0   44%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1   16 |      59.3      37.3      96.6 |   167.0   46%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1   20 |      70.0      44.8     114.8 |   175.6   49%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      1   24 |      81.1      53.0     134.1 |   180.4   50%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+      fit, 1 tok/expert:  gu = 11.1 + 2.97 n us (floor 1.87/expert)   down = 4.5 + 2.02 n us (floor 0.93/expert)
+
+    3 iq2_s    iq2_s      3    1 |      19.1       8.2      27.3 |    36.9   10%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3    2 |      19.6      10.9      30.5 |    66.1   18%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3    4 |      31.3      16.9      48.2 |    83.6   23%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3    8 |      46.2      30.6      76.8 |   105.0   29%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3   12 |      60.8      41.3     102.1 |   118.4   33%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3   16 |      79.5      54.7     134.2 |   120.1   33%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3   20 |      94.8      65.7     160.6 |   125.5   35%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    3 iq2_s    iq2_s      3   24 |     109.6      79.0     188.5 |   128.3   36%   native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+      fit, 3 tok/expert:  gu = 13.9 + 4.02 n us (floor 1.87/expert)   down = 5.0 + 3.07 n us (floor 0.93/expert)
+
+    5 iq2_xs   iq3_s      1    1 |      13.7       7.7      21.4 |    49.4   14%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1    2 |      14.0      11.3      25.3 |    83.6   23%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1    4 |      23.2      17.0      40.1 |   105.4   29%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1    8 |      35.4      28.0      63.4 |   133.3   37%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1   12 |      46.0      38.9      84.9 |   149.3   41%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1   16 |      57.3      51.0     108.4 |   156.0   43%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1   20 |      68.0      62.3     130.3 |   162.2   45%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      1   24 |      78.5      73.4     151.9 |   167.0   46%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+      fit, 1 tok/expert:  gu = 10.8 + 2.87 n us (floor 1.68/expert)   down = 5.3 + 2.84 n us (floor 1.25/expert)
+
+    5 iq2_xs   iq3_s      3    1 |      19.0       9.6      28.6 |    36.9   10%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3    2 |      19.4      15.0      34.3 |    61.6   17%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3    4 |      31.3      23.6      54.9 |    77.0   21%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3    8 |      46.1      39.8      85.9 |    98.4   27%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3   12 |      60.4      55.1     115.5 |   109.8   30%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3   16 |      78.8      73.3     152.1 |   111.2   31%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3   20 |      93.6      89.9     183.5 |   115.2   32%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    5 iq2_xs   iq3_s      3   24 |     108.2     106.0     214.2 |   118.4   33%   native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+      fit, 3 tok/expert:  gu = 14.0 + 3.96 n us (floor 1.68/expert)   down = 6.2 + 4.17 n us (floor 1.25/expert)
+
+    6 iq2_s    iq3_s      1    1 |      13.8       7.7      21.4 |    52.3   15%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1    2 |      14.1      11.6      25.8 |    87.1   24%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1    4 |      23.7      16.9      40.7 |   110.4   31%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1    8 |      37.5      28.1      65.6 |   136.8   38%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1   12 |      47.9      39.1      87.1 |   154.7   43%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1   16 |      59.1      51.2     110.3 |   162.9   45%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1   20 |      70.2      62.8     133.0 |   168.8   47%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      1   24 |      81.0      73.7     154.7 |   174.1   48%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+      fit, 1 tok/expert:  gu = 11.2 + 2.97 n us (floor 1.87/expert)   down = 5.3 + 2.86 n us (floor 1.25/expert)
+
+    6 iq2_s    iq3_s      3    1 |      19.0       9.5      28.6 |    39.3   11%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3    2 |      19.5      15.4      34.9 |    64.4   18%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3    4 |      31.3      23.1      54.5 |    82.4   23%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3    8 |      46.1      39.8      85.9 |   104.5   29%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3   12 |      60.8      55.4     116.1 |   116.0   32%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3   16 |      79.8      73.5     153.3 |   117.1   33%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3   20 |      94.7      90.2     184.9 |   121.4   34%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    6 iq2_s    iq3_s      3   24 |     109.6     106.3     215.8 |   124.8   35%   native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+      fit, 3 tok/expert:  gu = 13.9 + 4.02 n us (floor 1.87/expert)   down = 6.2 + 4.18 n us (floor 1.25/expert)
+
+    7 iq3_s    iq3_s      1    1 |      18.7       7.6      26.2 |    51.5   14%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1    2 |      19.2      11.9      31.2 |    86.8   24%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1    4 |      29.1      16.4      45.6 |   118.7   33%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1    8 |      43.5      27.8      71.4 |   151.5   42%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   12 |      57.6      38.8      96.3 |   168.4   47%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   16 |      76.7      50.9     127.6 |   169.4   47%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   20 |      90.7      62.3     153.0 |   176.7   49%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   24 |     104.8      73.4     178.1 |   182.1   51%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+      fit, 1 tok/expert:  gu = 13.2 + 3.85 n us (floor 2.50/expert)   down = 5.2 + 2.84 n us (floor 1.25/expert)
+
+    7 iq3_s    iq3_s      3    1 |      24.2       9.4      33.6 |    40.3   11%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3    2 |      24.7      15.4      40.1 |    67.4   19%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3    4 |      37.3      23.2      60.5 |    89.4   25%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3    8 |      56.6      39.5      96.1 |   112.6   31%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   12 |      75.7      55.2     130.9 |   123.9   34%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   16 |     101.4      73.4     174.9 |   123.7   34%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   20 |     120.3      90.0     210.3 |   128.6   36%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   24 |     138.0     105.9     244.0 |   133.0   37%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+      fit, 3 tok/expert:  gu = 16.6 + 5.12 n us (floor 2.50/expert)   down = 6.1 + 4.17 n us (floor 1.25/expert)
+
+    8 iq2_s    iq3_xxs    1    1 |      13.7       7.3      20.9 |    51.3   14%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1    2 |      14.2      10.7      24.9 |    86.2   24%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1    4 |      23.9      15.7      39.6 |   108.4   30%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1    8 |      36.9      26.1      63.0 |   136.4   38%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1   12 |      48.6      36.5      85.1 |   151.3   42%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1   16 |      59.2      48.0     107.2 |   160.2   44%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1   20 |      70.0      58.9     128.9 |   166.5   46%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    1   24 |      81.2      69.2     150.3 |   171.3   48%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+      fit, 1 tok/expert:  gu = 11.1 + 2.97 n us (floor 1.87/expert)   down = 4.8 + 2.69 n us (floor 1.12/expert)
+
+    8 iq2_s    iq3_xxs    3    1 |      19.1       8.8      27.9 |    38.4   11%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3    2 |      19.6      14.2      33.8 |    63.5   18%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3    4 |      31.4      21.5      52.8 |    81.2   23%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3    8 |      46.4      37.9      84.3 |   101.9   28%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3   12 |      60.8      52.9     113.7 |   113.3   31%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3   16 |      79.6      70.5     150.1 |   114.4   32%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3   20 |      94.7      86.5     181.2 |   118.5   33%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    8 iq2_s    iq3_xxs    3   24 |     109.4     102.1     211.5 |   121.8   34%   native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+      fit, 3 tok/expert:  gu = 14.0 + 4.01 n us (floor 1.87/expert)   down = 5.4 + 4.04 n us (floor 1.12/expert)
+
+   12 iq2_xs   iq2_s      1    1 |      13.7       6.5      20.2 |    46.5   13%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1    2 |      14.1       8.4      22.6 |    83.5   23%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1    4 |      23.1      13.1      36.2 |   104.0   29%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1    8 |      35.4      21.3      56.7 |   133.0   37%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1   12 |      46.0      29.0      75.0 |   150.7   42%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1   16 |      57.2      37.4      94.7 |   159.2   44%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1   20 |      67.8      44.9     112.7 |   167.2   46%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      1   24 |      78.3      53.2     131.5 |   171.9   48%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+      fit, 1 tok/expert:  gu = 10.9 + 2.85 n us (floor 1.68/expert)   down = 4.7 + 2.03 n us (floor 0.93/expert)
+
+   12 iq2_xs   iq2_s      3    1 |      19.1       8.3      27.3 |    34.5   10%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3    2 |      19.5      11.1      30.6 |    61.6   17%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3    4 |      31.4      16.8      48.1 |    78.3   22%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3    8 |      45.8      30.7      76.5 |    98.5   27%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3   12 |      60.3      41.6     101.8 |   111.0   31%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3   16 |      78.6      54.9     133.5 |   112.9   31%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3   20 |      93.5      66.0     159.4 |   118.2   33%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   12 iq2_xs   iq2_s      3   24 |     108.0      79.1     187.1 |   120.9   34%   native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+      fit, 3 tok/expert:  gu = 14.1 + 3.95 n us (floor 1.68/expert)   down = 5.1 + 3.08 n us (floor 0.93/expert)
+
+   13 iq3_xxs  iq3_s      1    1 |      16.9       7.7      24.6 |    50.9   14%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1    2 |      17.1      12.2      29.3 |    85.7   24%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1    4 |      26.3      17.0      43.3 |   115.7   32%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1    8 |      39.1      28.1      67.2 |   149.2   41%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1   12 |      51.7      39.1      90.8 |   165.6   46%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1   16 |      69.0      51.3     120.3 |   166.7   46%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1   20 |      81.8      62.7     144.5 |   173.5   48%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      1   24 |      94.6      73.7     168.4 |   178.7   50%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+      fit, 1 tok/expert:  gu = 11.8 + 3.47 n us (floor 2.23/expert)   down = 5.5 + 2.84 n us (floor 1.25/expert)
+
+   13 iq3_xxs  iq3_s      3    1 |      22.1       9.6      31.7 |    39.5   11%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3    2 |      22.4      15.6      38.0 |    66.0   18%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3    4 |      35.9      23.2      59.0 |    84.9   24%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3    8 |      54.3      39.8      94.1 |   106.5   30%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3   12 |      72.9      55.6     128.5 |   117.0   33%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3   16 |      96.1      73.7     169.8 |   118.1   33%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3   20 |     114.2      90.2     204.4 |   122.6   34%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   13 iq3_xxs  iq3_s      3   24 |     132.5     106.2     238.7 |   126.0   35%   native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+      fit, 3 tok/expert:  gu = 15.2 + 4.93 n us (floor 2.23/expert)   down = 6.3 + 4.18 n us (floor 1.25/expert)
+
+   26 iq2_xs   iq3_xxs    1    1 |      13.7       7.3      21.0 |    47.9   13%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1    2 |      14.0      10.8      24.8 |    81.4   23%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1    4 |      23.2      15.8      39.0 |   103.2   29%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1    8 |      35.0      26.0      61.0 |   132.1   37%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1   12 |      45.4      36.4      81.8 |   147.9   41%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1   16 |      57.2      47.9     105.1 |   153.4   43%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1   20 |      67.8      58.7     126.6 |   159.2   44%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    1   24 |      78.2      69.0     147.3 |   164.2   46%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+      fit, 1 tok/expert:  gu = 10.8 + 2.85 n us (floor 1.68/expert)   down = 4.9 + 2.67 n us (floor 1.12/expert)
+
+   26 iq2_xs   iq3_xxs    3    1 |      19.0       8.8      27.8 |    36.3   10%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3    2 |      19.4      14.2      33.7 |    59.9   17%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3    4 |      31.4      21.9      53.3 |    75.7   21%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3    8 |      46.0      37.7      83.7 |    96.3   27%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3   12 |      60.4      52.7     113.0 |   107.0   30%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3   16 |      78.7      70.2     148.9 |   108.3   30%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3   20 |      93.4      86.4     179.8 |   112.1   31%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   26 iq2_xs   iq3_xxs    3   24 |     107.9     102.0     209.9 |   115.2   32%   native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+      fit, 3 tok/expert:  gu = 14.1 + 3.95 n us (floor 1.68/expert)   down = 5.4 + 4.03 n us (floor 1.12/expert)
+
+   35 iq3_s    iq2_s      1    1 |      18.7       6.6      25.3 |    49.0   14%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1    2 |      19.1       8.5      27.6 |    89.6   25%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1    4 |      28.8      12.9      41.6 |   118.8   33%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1    8 |      43.2      21.5      64.7 |   153.0   43%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   12 |      57.2      29.0      86.2 |   172.2   48%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   16 |      76.6      37.4     114.0 |   173.6   48%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   20 |      90.5      44.8     135.4 |   182.8   51%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   24 |     104.2      53.2     157.4 |   188.6   52%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+      fit, 1 tok/expert:  gu = 13.1 + 3.83 n us (floor 2.50/expert)   down = 4.7 + 2.02 n us (floor 0.93/expert)
+
+   35 iq3_s    iq2_s      3    1 |      24.1       8.4      32.5 |    38.1   11%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3    2 |      24.6      11.2      35.8 |    69.2   19%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3    4 |      37.2      17.0      54.2 |    91.4   25%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3    8 |      56.4      30.8      87.2 |   113.4   32%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   12 |      75.7      41.7     117.5 |   126.4   35%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   16 |     101.6      55.0     156.7 |   126.3   35%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   20 |     119.8      66.1     185.9 |   133.1   37%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   24 |     138.4      79.2     217.6 |   136.5   38%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+      fit, 3 tok/expert:  gu = 16.5 + 5.13 n us (floor 2.50/expert)   down = 5.2 + 3.08 n us (floor 0.93/expert)
+
+   37 iq3_xxs  iq3_xxs    1    1 |      16.8       7.2      23.9 |    50.4   14%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1    2 |      17.2      11.0      28.2 |    85.5   24%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1    4 |      26.2      15.6      41.9 |   115.1   32%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1    8 |      39.0      26.0      65.0 |   148.2   41%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1   12 |      51.7      36.4      88.0 |   164.1   46%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1   16 |      69.0      47.9     116.9 |   164.8   46%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1   20 |      81.7      58.7     140.4 |   171.5   48%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    1   24 |      94.7      69.0     163.7 |   176.5   49%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+      fit, 1 tok/expert:  gu = 11.7 + 3.48 n us (floor 2.23/expert)   down = 4.9 + 2.67 n us (floor 1.12/expert)
+
+   37 iq3_xxs  iq3_xxs    3    1 |      22.0       8.7      30.7 |    39.2   11%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3    2 |      22.4      14.9      37.3 |    64.6   18%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3    4 |      35.9      21.6      57.5 |    83.8   23%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3    8 |      54.3      37.8      92.1 |   104.6   29%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3   12 |      72.6      52.9     125.5 |   115.1   32%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3   16 |      96.0      70.6     166.6 |   115.7   32%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3   20 |     114.5      86.3     200.8 |   120.0   33%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   37 iq3_xxs  iq3_xxs    3   24 |     132.5     102.3     234.7 |   123.1   34%   native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+      fit, 3 tok/expert:  gu = 15.2 + 4.93 n us (floor 2.23/expert)   down = 5.5 + 4.03 n us (floor 1.12/expert)
+

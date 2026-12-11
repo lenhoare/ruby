@@ -1,0 +1,55 @@
+strata: sm_86 (Ampere): 20 speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PF_FUSED_KQ HC_UPMIX Q80_ROWS1 EXP_MODE PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR ADAPT_FETCH
+device: NVIDIA GeForce RTX 3060, 28 SMs, L2 2304 KiB
+strata defaults for sm_86: 20 switches set
+device-to-device copy: 326.6 GB/s (read + write); %peak below is against 360 GB/s
+ggml backend: CUDA0 (NVIDIA GeForce RTX 3060)
+
+== experts: 4 real 3-token rounds from C:/dev/infer/tools/step0/prof/code-routing.bin, all 40 layers (gate/up + SwiGLU + down)
+layer gate/up  down      experts   MB/rnd |   llama us    GB/s   %pk |  strata us    GB/s   %pk |      err  strata kernels
+    0 iq2_xxs  iq3_s        23.0     22.8 |      147.1   158.4   44% |      143.7   160.8   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    1 iq1_m    iq2_xxs      16.5     12.0 |      124.7    99.5   28% |      111.2   110.0   31% |  0.0e+00  native_down_lds_kernel<16>+native_gu_fused_kernel<29>
+    2 iq2_xxs  iq2_xs       15.2     12.9 |      128.4   102.7   29% |       94.6   138.8   39% |  0.0e+00  native_down_lds_kernel<17>+native_gu_fused_kernel<16>
+    3 iq2_s    iq2_s        16.2     16.4 |      139.9   119.8   33% |      105.9   157.4   44% |  0.0e+00  native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+    4 iq2_xxs  iq3_s        17.2     17.1 |      145.8   119.9   33% |      118.5   146.5   41% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+    5 iq2_xs   iq3_s        16.5     17.4 |      151.9   117.8   33% |      122.5   144.5   40% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+    6 iq2_s    iq3_s        14.0     15.7 |      153.4   105.0   29% |      110.9   144.1   40% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+    7 iq3_s    iq3_s        15.0     20.3 |      169.2   122.6   34% |      132.2   155.5   43% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    8 iq2_s    iq3_xxs      17.2     18.5 |      144.9   131.2   36% |      122.8   153.0   42% |  0.0e+00  native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+    9 iq2_xxs  iq3_s        16.8     16.6 |      146.0   116.8   32% |      118.8   142.0   39% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+   10 iq2_s    iq3_xxs      16.0     17.2 |      144.0   122.5   34% |      118.1   147.7   41% |  0.0e+00  native_down_lds_kernel<18>+native_gu_fused_kernel<22>
+   11 iq2_s    iq3_s        17.0     19.1 |      154.5   126.7   35% |      125.4   154.4   43% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+   12 iq2_xs   iq2_s        16.5     15.5 |      139.1   114.9   32% |      104.8   151.1   42% |  0.0e+00  native_down_lds_kernel<22>+native_gu_fused_kernel<17>
+   13 iq3_xxs  iq3_s        16.2     20.4 |      157.6   132.5   37% |      132.1   156.4   43% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   14 iq2_xxs  iq3_s        19.2     19.1 |      146.4   133.8   37% |      128.7   150.4   42% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<16>
+   15 iq3_s    iq3_s        16.8     22.6 |      170.0   136.2   38% |      140.4   163.4   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   16 iq3_s    iq3_s        16.2     22.0 |      170.5   131.8   37% |      137.8   161.5   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   17 iq2_s    iq3_s        16.5     18.5 |      154.4   123.0   34% |      121.8   154.4   43% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+   18 iq2_s    iq3_s        19.0     21.3 |      154.6   141.4   39% |      132.1   163.7   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+   19 iq3_s    iq3_s        15.8     21.3 |      169.4   128.6   36% |      135.8   159.0   44% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   20 iq3_s    iq3_s        14.8     19.9 |      170.5   119.6   33% |      131.9   153.3   43% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   21 iq3_s    iq3_s        17.8     24.0 |      171.5   143.1   40% |      146.2   166.2   46% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   22 iq2_xs   iq3_s        16.5     17.4 |      152.5   117.3   33% |      124.3   142.4   40% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<17>
+   23 iq3_s    iq3_s        15.8     21.3 |      170.4   127.8   35% |      134.7   160.3   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   24 iq3_s    iq3_s        13.2     17.9 |      168.2   108.9   30% |      122.8   148.0   41% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   25 iq3_s    iq3_s        16.5     22.3 |      170.9   133.5   37% |      138.9   162.8   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   26 iq2_xs   iq3_xxs      20.0     20.2 |      143.9   143.9   40% |      132.6   154.2   43% |  0.0e+00  native_down_lds_kernel<18>+native_gu_fused_kernel<17>
+   27 iq3_s    iq3_s        16.0     21.6 |      169.8   130.3   36% |      136.6   160.5   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   28 iq2_s    iq2_s        15.8     15.9 |      141.0   115.7   32% |      102.2   158.1   44% |  0.0e+00  native_down_lds_kernel<22>+native_gu_fused_kernel<22>
+   29 iq3_s    iq3_s        17.2     23.3 |      172.3   138.4   38% |      145.0   162.9   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   30 iq3_s    iq3_s        16.2     22.0 |      170.6   131.7   37% |      138.7   160.5   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   31 iq3_s    iq3_s        15.8     21.3 |      168.8   129.0   36% |      134.7   160.2   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   32 iq3_s    iq3_s        13.8     18.6 |      169.0   112.5   31% |      125.8   149.9   42% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   33 iq2_s    iq3_s        16.5     18.5 |      154.0   123.3   34% |      122.6   153.3   43% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<22>
+   34 iq3_xxs  iq3_s        14.0     17.5 |      155.6   115.6   32% |      121.4   146.8   41% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<18>
+   35 iq3_s    iq2_s        18.2     22.6 |      159.0   145.5   40% |      131.2   174.5   48% |  0.0e+00  native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   36 iq3_s    iq3_s        16.8     22.6 |      171.5   135.0   38% |      141.8   161.8   45% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   37 iq3_xxs  iq3_xxs      19.0     22.9 |      148.9   157.7   44% |      142.1   163.1   45% |  0.0e+00  native_down_lds_kernel<18>+native_gu_fused_kernel<18>
+   38 iq3_s    iq3_s        19.5     26.4 |      214.4   125.7   35% |      296.5    89.9   25% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+   39 iq3_s    iq3_s        22.2     30.1 |      326.8    94.0   26% |      347.2    87.5   24% |  0.0e+00  native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+
+   one 3-token round, 40 layers: 793 MB of expert weights
+   llama.cpp :    6482 us (   6327 us main kernels -> 125.3 GB/s,  35% of 360)
+   strata    :    5476 us (   5398 us main kernels -> 146.9 GB/s,  41% of 360)
+   floor at 360 GB/s: 2203 us
+   per kernel (us per round)  llama.cpp:  mul_mat_vec_q_moe 6327  quantize_q8_1 155
+                              strata   :  native_down_lds_kernel<16> 48  native_down_lds_kernel<17> 40  native_down_lds_kernel<18> 230  native_down_lds_kernel<21> 1884  native_down_lds_kernel<22> 170  native_gu_fused_kernel<16> 301  native_gu_fused_kernel<17> 255  native_gu_fused_kernel<18> 221  native_gu_fused_kernel<21> 1625  native_gu_fused_kernel<22> 563  native_gu_fused_kernel<29> 61  native_quantize_q8_1_kernel 77

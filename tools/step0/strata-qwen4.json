@@ -1,0 +1,24 @@
+{
+  "exe": "C:/dev/infer/ref/strata-niko/build-q4/strata.exe",
+  "cwd": "C:/dev/infer/ref/strata-niko/terminal",
+  "backend": "cuda",
+  "arch": "qwen4exp_q4_lite",
+  "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+  "tokenizer": "D:/models/qw4-strata/pack-GSQ-RCO-IQ3_XXS/tokenizer",
+  "args": [
+    "--pack", "D:/models/qw4-strata/pack-GSQ-RCO-IQ3_XXS",
+    "--native", "D:/models/qw4-strata/trunk40-GSQ-RCO-IQ3_XXS.gguf",
+    "--native-dense-gguf", "D:/models/qw4-strata/trunk40-GSQ-RCO-IQ3_XXS.gguf",
+    "--ple-gguf", "D:/models/qw4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile", "D:/models/qw4-strata/expert-profile-40x256.bin",
+    "--expert-cache", "auto",
+    "--prefill", "4096",
+    "--vram-reserve-mib", "512",
+    "--kv", "int8",
+    "--mtp", "D:/models/qw4-strata/mtp-rt-blk40",
+    "--spec", "3",
+    "--spec-min-p", "0.5",
+    "--max-context", "32768"
+  ],
+  "log": "C:/dev/infer/tools/step0/strata-engine.log"
+}

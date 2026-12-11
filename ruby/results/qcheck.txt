@@ -1,0 +1,39 @@
+type     tensor                                         rows   cols | dequant err  | mmv 1 tok    mmv 4 tok   
+F32      (41 tensors) NOT SUPPORTED
+Q8_0     blk.0.ffn_down_shexp.weight                     256    512 |     0.00e+00 |     1.79e-08     2.15e-08 ok
+Q8_0     blk.19.hc_ffn_up.weight                         256    256 |     0.00e+00 |     3.41e-08     5.14e-08 ok
+Q8_0     blk.39.hc_ffn_up.weight                         256    256 |     0.00e+00 |     3.85e-08     3.38e-08 ok
+Q4_K     blk.0.attn_qkv_gate.weight                      256   2048 |     0.00e+00 |     1.15e-08     1.28e-08 ok
+Q4_K     blk.40.attn_output.weight                       256   4096 |     0.00e+00 |     9.92e-09     1.04e-08 ok
+Q4_K     blk.40.nextn.hc_head_up.weight                  256    256 |     0.00e+00 |     3.45e-08     4.05e-08 ok
+Q5_K     blk.1.ssm_out.weight                            256   4096 |     0.00e+00 |     8.71e-09     1.33e-08 ok
+Q5_K     blk.18.attn_qkv_gate.weight                     256   2048 |     0.00e+00 |     1.12e-08     1.49e-08 ok
+Q5_K     blk.37.ssm_out.weight                           256   4096 |     0.00e+00 |     1.80e-08     1.10e-08 ok
+Q6_K     output.weight                                   256   2048 |     0.00e+00 |     1.12e-08     1.41e-08 ok
+Q6_K     blk.12.ssm_out.weight                           256   4096 |     0.00e+00 |     8.73e-09     8.77e-09 ok
+Q6_K     blk.36.ssm_out.weight                           256   4096 |     0.00e+00 |     1.09e-08     1.19e-08 ok
+IQ2_XXS  blk.0.ffn_gate_exps.weight                      256   2048 |     0.00e+00 |     1.18e-08     1.27e-08 ok
+IQ2_XXS  blk.4.ffn_gate_exps.weight                      256   2048 |     0.00e+00 |     1.23e-08     1.33e-08 ok
+IQ2_XXS  blk.14.ffn_up_exps.weight                       256   2048 |     0.00e+00 |     1.34e-08     1.40e-08 ok
+IQ2_XS   blk.2.ffn_down_exps.weight                      256    512 |     0.00e+00 |     2.08e-08     2.21e-08 ok
+IQ2_XS   blk.12.ffn_up_exps.weight                       256   2048 |     0.00e+00 |     1.10e-08     1.34e-08 ok
+IQ2_XS   blk.26.ffn_up_exps.weight                       256   2048 |     0.00e+00 |     1.41e-08     1.20e-08 ok
+IQ3_XXS  blk.8.ffn_down_exps.weight                      256    512 |     0.00e+00 |     1.90e-08     1.75e-08 ok
+IQ3_XXS  blk.26.ffn_down_exps.weight                     256    512 |     0.00e+00 |     1.85e-08     2.61e-08 ok
+IQ3_XXS  blk.37.ffn_up_exps.weight                       256   2048 |     0.00e+00 |     1.19e-08     1.43e-08 ok
+IQ4_NL   per_layer_token_embd.weight                     256    128 |     0.00e+00 |     3.96e-08     3.87e-08 ok
+IQ3_S    blk.0.ffn_down_exps.weight                      256    512 |     0.00e+00 |     1.97e-08     2.21e-08 ok
+IQ3_S    blk.24.ffn_down_exps.weight                     256    512 |     0.00e+00 |     1.56e-08     1.90e-08 ok
+IQ3_S    blk.39.ffn_up_exps.weight                       256   2048 |     0.00e+00 |     1.02e-08     1.33e-08 ok
+IQ2_S    blk.3.ffn_down_exps.weight                      256    512 |     0.00e+00 |     1.55e-08     1.92e-08 ok
+IQ2_S    blk.11.ffn_up_exps.weight                       256   2048 |     0.00e+00 |     1.15e-08     1.03e-08 ok
+IQ2_S    blk.35.ffn_down_exps.weight                     256    512 |     0.00e+00 |     2.54e-08     2.12e-08 ok
+IQ4_XS   blk.1.attn_qkv_gate.weight                      256   2048 |     0.00e+00 |     1.15e-08     1.21e-08 ok
+IQ4_XS   blk.30.attn_qkv_gate.weight                     256   2048 |     0.00e+00 |     1.27e-08     1.45e-08 ok
+IQ4_XS   blk.39.attn_q.weight                            256   2048 |     0.00e+00 |     1.71e-08     2.26e-08 ok
+IQ1_M    blk.1.ffn_gate_exps.weight                      256   2048 |     0.00e+00 |     1.19e-08     1.23e-08 ok
+BF16     output_hc_down.weight                           256   8192 |     0.00e+00 |     9.63e-09     9.88e-09 ok
+BF16     blk.19.indexer.k_proj.weight                    128   2048 |     0.00e+00 |     1.22e-08     1.74e-08 ok
+BF16     blk.40.indexer.q_proj.weight                    256   2048 |     0.00e+00 |     1.17e-08     1.29e-08 ok
+
+SOME FAILED

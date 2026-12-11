@@ -1,0 +1,58 @@
+﻿kbench.bat : strata: sm_86 (Ampere): 20 speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you 
+set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same 
+text, STRATA_ADAPT_FETCH=0 turns it off): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS 
+B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PF_FUSED_KQ HC_UPMIX Q80_ROWS1 EXP_MODE 
+PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR ADAPT_FETCH
+At line:1 char:433
++ ... infer\ruby; & .\kbench.bat --suite egroups --only iq3_s --iters 20 2> ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (strata: sm_86 (...UNR ADAPT_FETCH:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+device: NVIDIA GeForce RTX 3060, 28 SMs, L2 2304 KiB
+strata defaults for sm_86: 20 switches set
+device-to-device copy: 333.6 GB/s (read + write); %peak below is against 360 GB/s
+ggml backend: CUDA0 (NVIDIA GeForce RTX 3060)
+
+== egroups: Strata's grouped expert call, n experts per call (cold), one layer per format pair
+layer gate/up  down     tok    n |     gu us   down us  total us |    GB/s   %pk
+    7 iq3_s    iq3_s      1    1 |      18.6       7.6      26.2 |    51.5   14%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1    2 |      19.0      10.6      29.6 |    91.3   25%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1    4 |      27.7      16.7      44.4 |   121.8   34%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1    8 |      41.8      27.9      69.7 |   155.1   43%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   12 |      55.9      38.9      94.8 |   171.2   48%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   16 |      74.7      51.0     125.8 |   172.0   48%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   20 |      88.9      62.5     151.4 |   178.6   50%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      1   24 |     102.7      73.5     176.2 |   184.1   51%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+      fit, 1 tok/expert:  gu = 12.6 + 3.77 n us (floor 2.50/expert)   down = 4.9 + 2.87 n us (floor 1.25/expert)
+
+    7 iq3_s    iq3_s      3    1 |      24.2       9.3      33.5 |    40.3   11%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3    2 |      24.6      14.5      39.1 |    69.2   19%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3    4 |      36.1      23.3      59.4 |    91.0   25%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3    8 |      55.5      39.6      95.1 |   113.7   32%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   12 |      74.5      55.3     129.8 |   125.0   35%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   16 |      99.9      73.4     173.3 |   124.8   35%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   20 |     118.6      90.0     208.6 |   129.6   36%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+    7 iq3_s    iq3_s      3   24 |     136.7     106.2     242.9 |   133.6   37%   native_down_lds_kernel<21>+native_gu_fused_kernel<21>
+      fit, 3 tok/expert:  gu = 16.2 + 5.06 n us (floor 2.50/expert)   down = 5.9 + 4.19 n us (floor 1.25/expert)
+
+   35 iq3_s    iq2_s      1    1 |      18.6       6.6      25.1 |    49.2   14%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1    2 |      18.9       7.8      26.7 |    92.8   26%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1    4 |      27.7      12.9      40.6 |   121.9   34%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1    8 |      41.8      21.5      63.3 |   156.4   43%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   12 |      55.9      28.7      84.6 |   175.4   49%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   16 |      70.7      34.9     105.5 |   187.5   52%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   20 |      83.5      41.8     125.3 |   197.4   55%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      1   24 |      96.8      49.7     146.5 |   202.6   56%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+      fit, 1 tok/expert:  gu = 13.8 + 3.49 n us (floor 2.50/expert)   down = 5.2 + 1.87 n us (floor 0.93/expert)
+
+   35 iq3_s    iq2_s      3    1 |      22.5       7.8      30.2 |    40.9   11%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3    2 |      22.8       9.8      32.6 |    75.9   21%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3    4 |      33.7      15.8      49.4 |   100.1   28%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3    8 |      51.9      28.6      80.5 |   122.9   34%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   12 |      69.9      38.7     108.6 |   136.7   38%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   16 |      93.8      51.1     144.9 |   136.6   38%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   20 |     111.5      61.3     172.8 |   143.1   40%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+   35 iq3_s    iq2_s      3   24 |     129.2      73.5     202.6 |   146.5   41%   native_down_lds_kernel<22>+native_gu_fused_kernel<21>
+      fit, 3 tok/expert:  gu = 14.8 + 4.79 n us (floor 2.50/expert)   down = 4.7 + 2.86 n us (floor 0.93/expert)
+

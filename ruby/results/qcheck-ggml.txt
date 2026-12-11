@@ -1,0 +1,46 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 12287 MiB):
+  Device 0: NVIDIA GeForce RTX 3060, compute capability 8.6, VMM: yes, VRAM: 12287 MiB
+load_backend: loaded CUDA backend from C:\dev\infer\ruby\build\ggml-cuda.dll
+llama.cpp backend: CUDA0 (NVIDIA GeForce RTX 3060)
+type     tensor                                         rows   cols | dequant   | mmv 1 tok mmv 4 tok | vs llama.cpp CUDA: float act q8_1 act 
+F32      blk.0.ffn_gate_inp.weight                       256   2048 |   0.0e+00 |   1.6e-08   1.8e-08 |                      9.0e-05   9.0e-05 FAIL
+F32      blk.20.ffn_gate_inp.weight                      256   2048 |   0.0e+00 |   8.9e-09   1.2e-08 |                      4.3e-05   4.3e-05 FAIL
+F32      blk.40.ffn_gate_inp.weight                      256   2048 |   0.0e+00 |   3.6e-08   3.2e-08 |                      1.2e-04   1.2e-04 FAIL
+Q8_0     blk.0.ffn_down_shexp.weight                     256    512 |   0.0e+00 |   1.9e-08   2.4e-08 |                      1.4e-03   4.5e-08 ok
+Q8_0     blk.19.hc_ffn_up.weight                         256    256 |   0.0e+00 |   2.9e-08   4.0e-08 |                      2.0e-03   4.8e-08 ok
+Q8_0     blk.39.hc_ffn_up.weight                         256    256 |   0.0e+00 |   3.6e-08   4.1e-08 |                      2.0e-03   4.8e-08 ok
+Q4_K     blk.0.attn_qkv_gate.weight                      256   2048 |   0.0e+00 |   1.3e-08   1.2e-08 |                      6.9e-04   7.3e-05 FAIL
+Q4_K     blk.40.attn_output.weight                       256   4096 |   0.0e+00 |   8.2e-09   1.4e-08 |                      4.5e-04   8.1e-05 FAIL
+Q4_K     blk.40.nextn.hc_head_up.weight                  256    256 |   0.0e+00 |   3.0e-08   4.0e-08 |                      2.3e-03   9.2e-08 ok
+Q5_K     blk.1.ssm_out.weight                            256   4096 |   0.0e+00 |   1.1e-08   1.6e-08 |                      5.1e-04   6.1e-05 FAIL
+Q5_K     blk.18.attn_qkv_gate.weight                     256   2048 |   0.0e+00 |   1.1e-08   1.5e-08 |                      6.2e-04   6.1e-05 FAIL
+Q5_K     blk.37.ssm_out.weight                           256   4096 |   0.0e+00 |   7.8e-09   1.2e-08 |                      6.2e-04   1.4e-04 FAIL
+Q6_K     output.weight                                   256   2048 |   0.0e+00 |   9.4e-09   1.3e-08 |                      6.8e-04   2.4e-05 FAIL
+Q6_K     blk.12.ssm_out.weight                           256   4096 |   0.0e+00 |   9.4e-09   1.1e-08 |                      4.9e-04   2.1e-05 FAIL
+Q6_K     blk.36.ssm_out.weight                           256   4096 |   0.0e+00 |   8.3e-09   1.2e-08 |                      4.6e-04   2.1e-05 FAIL
+IQ2_XXS  blk.0.ffn_gate_exps.weight                      256   2048 |   0.0e+00 |   1.2e-08   1.2e-08 |                      6.3e-04   6.8e-06 ok
+IQ2_XXS  blk.4.ffn_gate_exps.weight                      256   2048 |   0.0e+00 |   1.3e-08   1.0e-08 |                      5.5e-04   4.3e-06 ok
+IQ2_XXS  blk.14.ffn_up_exps.weight                       256   2048 |   0.0e+00 |   1.3e-08   1.3e-08 |                      8.7e-04   5.2e-06 ok
+IQ2_XS   blk.2.ffn_down_exps.weight                      256    512 |   0.0e+00 |   1.6e-08   2.7e-08 |                      1.4e-03   1.3e-05 FAIL
+IQ2_XS   blk.12.ffn_up_exps.weight                       256   2048 |   0.0e+00 |   9.5e-09   1.3e-08 |                      5.7e-04   3.5e-06 ok
+IQ2_XS   blk.26.ffn_up_exps.weight                       256   2048 |   0.0e+00 |   1.5e-08   1.3e-08 |                      7.4e-04   5.1e-06 ok
+IQ3_XXS  blk.8.ffn_down_exps.weight                      256    512 |   0.0e+00 |   1.9e-08   2.2e-08 |                      1.2e-03   2.1e-06 ok
+IQ3_XXS  blk.26.ffn_down_exps.weight                     256    512 |   0.0e+00 |   1.8e-08   2.2e-08 |                      1.4e-03   1.9e-06 ok
+IQ3_XXS  blk.37.ffn_up_exps.weight                       256   2048 |   0.0e+00 |   1.2e-08   1.0e-08 |                      7.0e-04   9.3e-07 ok
+IQ4_NL   per_layer_token_embd.weight                     256    128 |   0.0e+00 |   2.6e-08   3.3e-08 |                      2.7e-03   5.5e-08 ok
+IQ3_S    blk.0.ffn_down_exps.weight                      256    512 |   0.0e+00 |   1.9e-08   3.0e-08 |                      1.3e-03   3.2e-08 ok
+IQ3_S    blk.24.ffn_down_exps.weight                     256    512 |   0.0e+00 |   1.5e-08   2.1e-08 |                      1.2e-03   3.1e-08 ok
+IQ3_S    blk.39.ffn_up_exps.weight                       256   2048 |   0.0e+00 |   1.1e-08   2.1e-08 |                      7.1e-04   1.5e-08 ok
+IQ2_S    blk.3.ffn_down_exps.weight                      256    512 |   0.0e+00 |   1.8e-08   2.1e-08 |                      1.3e-03   1.2e-05 FAIL
+IQ2_S    blk.11.ffn_up_exps.weight                       256   2048 |   0.0e+00 |   1.2e-08   1.1e-08 |                      7.5e-04   3.5e-06 ok
+IQ2_S    blk.35.ffn_down_exps.weight                     256    512 |   0.0e+00 |   2.0e-08   2.2e-08 |                      1.5e-03   9.4e-06 ok
+IQ4_XS   blk.1.attn_qkv_gate.weight                      256   2048 |   0.0e+00 |   1.2e-08   1.4e-08 |                      1.0e-03   1.8e-08 ok
+IQ4_XS   blk.30.attn_qkv_gate.weight                     256   2048 |   0.0e+00 |   1.5e-08   1.2e-08 |                      7.0e-04   1.9e-08 ok
+IQ4_XS   blk.39.attn_q.weight                            256   2048 |   0.0e+00 |   1.6e-08   1.8e-08 |                      8.1e-04   2.2e-08 ok
+IQ1_M    blk.1.ffn_gate_exps.weight                      256   2048 |   0.0e+00 |   1.1e-08   1.4e-08 |                      7.9e-04   1.9e-08 ok
+IQ1_M    blk.1.ffn_up_exps.weight                        256   2048 |   0.0e+00 |   1.2e-08   1.4e-08 |                      6.4e-04   1.5e-08 ok
+BF16     output_hc_down.weight                           256   8192 |   0.0e+00 |   7.5e-09   9.7e-09 |                      1.2e-04   1.2e-04 FAIL
+BF16     blk.19.indexer.k_proj.weight                    128   2048 |   0.0e+00 |   1.6e-08   1.5e-08 |                      2.3e-04   2.3e-04 FAIL
+BF16     blk.40.indexer.q_proj.weight                    256   2048 |   0.0e+00 |   1.3e-08   1.8e-08 |                      2.6e-04   2.6e-04 FAIL
+
+SOME FAILED

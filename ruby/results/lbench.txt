@@ -1,0 +1,44 @@
+﻿NVIDIA GeForce RTX 3060  SM86  driver CUDA 13030  K=50  grid 28x128 per node
+
+host   n= 350 args=  8 chain  host     70.4 us  ( 0.20 us/node)  gpu    305.1 us  wall    319.4 us
+hostK  n= 350 args=  8 chain  host    227.8 us  ( 0.65 us/node)  gpu    299.8 us  wall    300.0 us
+patch  n= 350 args=  8 chain  setparams     74.5 us  then launch     66.2 us  gpu    305.2 us
+devexe n= 350 args=  8 chain  host      5.7 us  ( 0.02 us/node)  gpu    312.3 us  wall    318.0 us
+tail   n= 350 args=  8 chain  host      8.6 us once for K=50  gpu    265.4 us/round  wall    265.6 us/round  (counter left 0)
+while  n= 350 args=  8 chain  host     10.2 us once for K=50  gpu    260.7 us/round  wall    260.9 us/round  (counter left 0)
+
+host   n= 350 args=256 fork   host      7.2 us  ( 0.02 us/node)  gpu    217.0 us  wall    225.8 us
+hostK  n= 350 args=256 fork   host      9.1 us  ( 0.03 us/node)  gpu    197.7 us  wall    197.9 us
+patch  n= 350 args=256 fork   setparams    109.5 us  then launch     16.9 us  gpu    222.1 us
+devexe n= 350 args=256 fork   host      7.7 us  ( 0.02 us/node)  gpu    255.1 us  wall    260.3 us
+tail   n= 350 args=256 fork   host      7.9 us once for K=50  gpu    179.0 us/round  wall    179.1 us/round  (counter left 0)
+while  n= 350 args=256 fork   host     17.8 us once for K=50  gpu    163.7 us/round  wall    163.9 us/round  (counter left 0)
+
+host   n= 700 args=  8 chain  host    414.2 us  ( 0.59 us/node)  gpu    554.0 us  wall    579.5 us
+hostK  n= 700 args=  8 chain  host    562.6 us  ( 0.80 us/node)  gpu    565.0 us  wall    565.2 us
+patch  n= 700 args=  8 chain  setparams    148.5 us  then launch    403.8 us  gpu    567.3 us
+devexe n= 700 args=  8 chain  host     24.8 us  ( 0.04 us/node)  gpu    510.6 us  wall    516.5 us
+tail   n= 700 args=  8 chain  host     11.8 us once for K=50  gpu    472.7 us/round  wall    472.8 us/round  (counter left 0)
+while  n= 700 args=  8 chain  host     15.0 us once for K=50  gpu    473.6 us/round  wall    474.4 us/round  (counter left 0)
+
+host   n= 700 args=256 fork   host      6.6 us  ( 0.01 us/node)  gpu    361.6 us  wall    368.0 us
+hostK  n= 700 args=256 fork   host      9.0 us  ( 0.01 us/node)  gpu    353.8 us  wall    354.0 us
+patch  n= 700 args=256 fork   setparams    208.4 us  then launch     80.1 us  gpu    446.5 us
+devexe n= 700 args=256 fork   host     14.2 us  ( 0.02 us/node)  gpu    391.2 us  wall    397.7 us
+tail   n= 700 args=256 fork   host     15.6 us once for K=50  gpu    345.9 us/round  wall    346.1 us/round  (counter left 0)
+while  n= 700 args=256 fork   host     15.2 us once for K=50  gpu    341.0 us/round  wall    341.4 us/round  (counter left 0)
+
+host   n=1400 args=  8 chain  host    989.5 us  ( 0.71 us/node)  gpu   1187.7 us  wall   1196.7 us
+hostK  n=1400 args=  8 chain  host   1099.7 us  ( 0.79 us/node)  gpu   1127.0 us  wall   1127.1 us
+patch  n=1400 args=  8 chain  setparams    312.3 us  then launch    985.5 us  gpu   1159.2 us
+devexe n=1400 args=  8 chain  host      7.1 us  ( 0.01 us/node)  gpu    987.1 us  wall    993.8 us
+tail   n=1400 args=  8 chain  host      8.5 us once for K=50  gpu    940.9 us/round  wall    941.1 us/round  (counter left 0)
+while  n=1400 args=  8 chain  host     21.9 us once for K=50  gpu    944.4 us/round  wall    945.5 us/round  (counter left 0)
+
+host   n=1400 args=256 fork   host      7.7 us  ( 0.01 us/node)  gpu    699.5 us  wall    708.7 us
+hostK  n=1400 args=256 fork   host      8.3 us  ( 0.01 us/node)  gpu    689.3 us  wall    689.4 us
+patch  n=1400 args=256 fork   setparams    428.5 us  then launch     57.0 us  gpu    768.0 us
+devexe n=1400 args=256 fork   host     12.7 us  ( 0.01 us/node)  gpu    721.9 us  wall    726.8 us
+tail   n=1400 args=256 fork   host      7.8 us once for K=50  gpu    679.6 us/round  wall    680.0 us/round  (counter left 0)
+while  n=1400 args=256 fork   host     47.1 us once for K=50  gpu    673.0 us/round  wall    674.0 us/round  (counter left 0)
+

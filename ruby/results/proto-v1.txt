@@ -1,0 +1,49 @@
+﻿kbench.bat : strata: sm_86 (Ampere): 20 speed switches on by default (STRATA_SM86_PERF=0 turns them off; a switch you 
+set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same 
+text, STRATA_ADAPT_FETCH=0 turns it off): ADAPT_LAG CPU_IQ_ALL_EXACT1 SIDE_MIXER ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS 
+B6_MMVQ_ROWS DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PF_FUSED_KQ HC_UPMIX Q80_ROWS1 EXP_MODE 
+PREFILL_CPU_SHARE_NT QFUSE SMALL_UNR ADAPT_FETCH
+At line:1 char:324
++ ... infer\ruby; & .\kbench.bat --suite proto --iters 20 --rounds 4 2>&1 | ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (strata: sm_86 (...UNR ADAPT_FETCH:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+device: NVIDIA GeForce RTX 3060, 28 SMs, L2 2304 KiB
+strata defaults for sm_86: 20 switches set
+device-to-device copy: 333.6 GB/s (read + write); %peak below is against 360 GB/s
+ggml backend: CUDA0 (NVIDIA GeForce RTX 3060)
+
+== proto: ruby x-stationary IQ3_S expert kernels vs Strata (cold)
+IQ3_S/IQ3_S layers: 17
+L7 n=1 tok/exp=1       | strata gu   18.6 dn    7.7 =   26.2 us   14% | ruby gu   14.5 dn    5.3 =   19.8 us   19% | x1.33  err 8.0e-08
+L7 n=4 tok/exp=1       | strata gu   27.7 dn   16.5 =   44.2 us   34% | ruby gu   23.4 dn   11.4 =   34.8 us   43% | x1.27  err 1.5e-07
+L7 n=8 tok/exp=1       | strata gu   41.7 dn   27.8 =   69.5 us   43% | ruby gu   28.8 dn   17.2 =   46.0 us   65% | x1.51  err 1.5e-07
+L7 n=16 tok/exp=1      | strata gu   74.5 dn   51.0 =  125.5 us   48% | ruby gu   52.1 dn   28.8 =   80.8 us   74% | x1.55  err 1.2e-07
+L7 n=24 tok/exp=1      | strata gu  102.8 dn   73.4 =  176.2 us   51% | ruby gu   72.6 dn   40.2 =  112.8 us   80% | x1.56  err 1.2e-07
+L7 n=1 tok/exp=3       | strata gu   24.2 dn    9.4 =   33.6 us   11% | ruby gu   24.6 dn    7.0 =   31.5 us   12% | x1.07  err 1.5e-07
+L7 n=4 tok/exp=3       | strata gu   36.1 dn   23.0 =   59.1 us   25% | ruby gu   31.4 dn   13.5 =   44.8 us   34% | x1.32  err 1.5e-07
+L7 n=8 tok/exp=3       | strata gu   55.3 dn   39.6 =   94.9 us   32% | ruby gu   36.9 dn   19.8 =   56.7 us   53% | x1.67  err 1.2e-07
+L7 n=16 tok/exp=3      | strata gu   93.5 dn   68.1 =  161.6 us   37% | ruby gu   63.1 dn   31.4 =   94.4 us   64% | x1.71  err 1.2e-07
+L7 n=24 tok/exp=3      | strata gu  128.4 dn   98.6 =  227.1 us   40% | ruby gu   88.0 dn   44.1 =  132.1 us   68% | x1.72  err 5.1e-05
+
+real rounds (4), per layer, time per round:
+L7 round0 n=15         | strata gu   71.3 dn   51.5 =  122.8 us   46% | ruby gu   58.3 dn   27.5 =   85.9 us   66% | x1.43  err 4.3e-05
+L15 round0 n=14        | strata gu   64.0 dn   47.9 =  111.8 us   47% | ruby gu   51.0 dn   25.8 =   76.8 us   68% | x1.46  err 1.0e-07
+L16 round0 n=11        | strata gu   57.8 dn   41.7 =   99.5 us   41% | ruby gu   46.5 dn   20.8 =   67.3 us   61% | x1.48  err 1.2e-07
+L19 round0 n=11        | strata gu   60.3 dn   44.3 =  104.6 us   39% | ruby gu   50.6 dn   22.1 =   72.8 us   57% | x1.44  err 7.3e-08
+L20 round0 n=16        | strata gu   72.4 dn   51.6 =  123.9 us   48% | ruby gu   56.5 dn   27.8 =   84.3 us   71% | x1.47  err 1.5e-07
+L21 round0 n=15        | strata gu   69.5 dn   49.8 =  119.3 us   47% | ruby gu   56.9 dn   27.5 =   84.5 us   67% | x1.41  err 1.2e-07
+L23 round0 n=15        | strata gu   67.6 dn   50.1 =  117.7 us   48% | ruby gu   57.2 dn   26.8 =   84.1 us   67% | x1.40  err 1.9e-04
+L24 round0 n=13        | strata gu   64.0 dn   46.3 =  110.3 us   44% | ruby gu   50.7 dn   23.8 =   74.5 us   66% | x1.48  err 1.2e-07
+L25 round0 n=13        | strata gu   62.2 dn   46.1 =  108.4 us   45% | ruby gu   50.9 dn   24.6 =   75.5 us   65% | x1.44  err 7.5e-08
+L27 round0 n=18        | strata gu   79.2 dn   56.7 =  135.9 us   50% | ruby gu   68.5 dn   32.1 =  100.6 us   67% | x1.35  err 1.4e-07
+L29 round0 n=15        | strata gu   70.7 dn   50.4 =  121.1 us   47% | ruby gu   57.4 dn   28.0 =   85.4 us   66% | x1.42  err 1.6e-07
+L30 round0 n=17        | strata gu   72.8 dn   53.6 =  126.5 us   50% | ruby gu   60.4 dn   29.2 =   89.6 us   71% | x1.41  err 1.7e-07
+L31 round0 n=15        | strata gu   67.0 dn   50.0 =  117.0 us   48% | ruby gu   56.6 dn   26.6 =   83.2 us   68% | x1.41  err 5.5e-08
+L32 round0 n=14        | strata gu   65.0 dn   48.1 =  113.1 us   46% | ruby gu   56.7 dn   26.7 =   83.5 us   63% | x1.35  err 1.6e-07
+L36 round0 n=18        | strata gu   78.2 dn   56.2 =  134.3 us   50% | ruby gu   58.2 dn   30.8 =   89.0 us   76% | x1.51  err 5.2e-08
+L38 round0 n=16        | strata gu   72.2 dn   52.8 =  125.0 us   48% | ruby gu   58.1 dn   27.8 =   86.0 us   70% | x1.45  err 1.2e-07
+L39 round0 n=21        | strata gu   87.4 dn   62.3 =  149.7 us   53% | ruby gu   67.6 dn   34.5 =  102.1 us   77% | x1.47  err 9.8e-08
+
+IQ3_S/IQ3_S layers, one round: strata 2162 us, ruby 1511 us (x1.43), worst rel err 2.7e-03
