@@ -126,12 +126,24 @@ __global__ void k_box_publish_toks(BoxHead* b, const int* toks, const int* pos, 
     if (threadIdx.x == 0 && ok) box_ring(b, W, pos);
 }
 
+__device__ unsigned long long g_box_spin[4];   // ns spun, plan / ack; waits that spun, plan / ack
+__device__ __forceinline__ unsigned long long gtimer() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
 __global__ void k_box_wait_copy(const BoxHead* b, const int* mask, const int4* src, int4* dst, int64_t row16, int plan) {
     const int r = blockIdx.y;
     if (mask && !mask[r]) return;
     if (threadIdx.x == 0) {
-        if (plan) while (b->plan.v != b->door.v) {}
-        else while (b->ack.v != b->door.v) {}
+        const unsigned long long t0 = gtimer();
+        bool spun = false;
+        if (plan) while (b->plan.v != b->door.v) spun = true;
+        else while (b->ack.v != b->door.v) spun = true;
+        if (spun && blockIdx.x == 0 && r == 0) {
+            atomicAdd(&g_box_spin[plan ? 0 : 1], gtimer() - t0);
+            atomicAdd(&g_box_spin[plan ? 2 : 3], 1ull);
+        }
     }
     __syncthreads();
     __threadfence_system();
@@ -293,6 +305,31 @@ void moe_combine(const float* dn, const float* cres, const int* cpu, const float
     k_moe_combine<<<dim3(blocks(ne), W), 256, 0, s>>>(dn, cres, cpu, w, sd, sg, out, k, ne, 0);
     check("moe_combine");
 }
+// k_moe_combine (sg_logit) then e_hc_post on its rows: X[t][c][d] = res[t][c][d] + acc * (2 sigmoid(inj[t][c]))
+__global__ void k_moe_combine_post(const float* dn, const float* cres, const int* cpu, const float* w, const float* sd,
+                                   const float* sg, int k, int ne, int hc, const float* res, const float* inj,
+                                   int64_t is, float* X) {
+    const int t = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= ne) return;
+    float acc = 0.0f;
+    for (int s = 0; s < k; ++s) {
+        const int64_t j = (int64_t) t * k + s;
+        const float src = cpu[j] ? cres[j * ne + d] : dn[j * ne + d];
+        acc = __fadd_rn(acc, __fmul_rn(src, w[j]));
+    }
+    acc = __fadd_rn(acc, __fmul_rn(sd[(int64_t) t * ne + d], sigm_c(sg[t])));
+    for (int c = 0; c < hc; ++c) {
+        const int64_t i = ((int64_t) t * hc + c) * ne + d;
+        X[i] = res[i] + acc * (2.0f * sigm_c(inj[t * is + c]));
+    }
+}
+void moe_combine_post(const float* dn, const float* cres, const int* cpu, const float* w, const float* sd,
+                      const float* sg_logit, int W, int k, int ne, int hc, const float* res, const float* inj,
+                      int64_t inj_stride, float* X, cudaStream_t s) {
+    k_moe_combine_post<<<dim3(blocks(ne), W), 256, 0, s>>>(dn, cres, cpu, w, sd, sg_logit, k, ne, hc, res, inj,
+                                                            inj_stride, X);
+    check("moe_combine_post");
+}
 void moe_combine_logit(const float* dn, const float* cres, const int* cpu, const float* w, const float* sd,
                        const float* sg_logit, float* out, int W, int k, int ne, cudaStream_t s) {
     k_moe_combine<<<dim3(blocks(ne), W), 256, 0, s>>>(dn, cres, cpu, w, sd, sg_logit, out, k, ne, 1);
@@ -440,6 +477,12 @@ void box_publish(BoxHead* b, const float* src_f, float* dst_f, int64_t nf, const
 void box_publish_toks(BoxHead* b, const int* toks, const int* pos, int back, int W, int* dst, cudaStream_t s) {
     k_box_publish_toks<<<1, 32, 0, s>>>(b, toks, pos, back, W, dst);
     check("box_publish_toks");
+}
+void box_spin_read(double* out4, bool reset) {
+    unsigned long long h[4];
+    cudaMemcpyFromSymbol(h, g_box_spin, sizeof h);
+    for (int i = 0; i < 4; ++i) out4[i] = (double) h[i];
+    if (reset) { const unsigned long long z[4] = {}; cudaMemcpyToSymbol(g_box_spin, z, sizeof z); }
 }
 void box_wait_copy(const BoxHead* b, const int* mask, const void* src, void* dst, size_t row_bytes, int rows,
                    cudaStream_t s, bool plan) {

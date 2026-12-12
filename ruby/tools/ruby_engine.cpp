@@ -22,6 +22,7 @@
 
 #include "../src/engine.hpp"
 #include "../src/kl_ref.hpp"
+#include "../src/kernels/engine_k.hpp"
 #include "../src/forward.hpp"
 #include "../src/model.hpp"
 #include "../src/tokenizer.hpp"
@@ -171,7 +172,9 @@ int main(int argc, char** argv) {
         ruby::Engine E(m, eo);
         if (spin) E.set_spin(true);
         std::map<int, uint64_t> ehash;
-        if (ref || lockstep) E.on_logits = [&](int pos, const float* dev) {   // (a callback forces eager prefill)
+        // RUBY_LOGIT_HASH=1: every committed position's logits hashed (A/B bit-identity checks of kernel changes)
+        const bool logit_hash = std::getenv("RUBY_LOGIT_HASH") && std::atoi(std::getenv("RUBY_LOGIT_HASH")) != 0;
+        if (ref || lockstep || logit_hash) E.on_logits = [&](int pos, const float* dev) {   // (a callback forces eager prefill)
             std::vector<float> v(nv);
             cudaMemcpy(v.data(), dev, (size_t) nv * 4, cudaMemcpyDeviceToHost);
             if (ehash.count(pos)) std::printf("position %d committed twice\n", pos);
@@ -242,12 +245,20 @@ int main(int argc, char** argv) {
         if (mode == "while") {
             E.on_logits = nullptr;   // no host between rounds: tokens only
             E.generate(1 + W);       // the first launch instantiates the graph; time the rest
+            static const bool box_stats = std::getenv("RUBY_BOX_STATS") && std::atoi(std::getenv("RUBY_BOX_STATS")) != 0;
+            double bs[4];
+            if (box_stats) { cudaDeviceSynchronize(); ruby::k::box_spin_read(bs, true); }
             t0 = clk::now();
             const int g0 = (int) E.generated().size();
             E.generate(n_gen);
             const double t = since(t0);
             const int g1 = (int) E.generated().size();
             std::printf("while: %d tokens in %.3f s = %.1f tok/s (reference kernels)\n", g1 - g0, t, (g1 - g0) / t);
+            if (box_stats) {
+                cudaDeviceSynchronize();
+                ruby::k::box_spin_read(bs, true);
+                std::printf("box spin: plan %.1f ms (%.0f waits), ack %.1f ms (%.0f waits)\n", bs[0] / 1e6, bs[2], bs[1] / 1e6, bs[3]);
+            }
         } else
             while ((int) E.generated().size() < n_gen && !E.stopped()) {
                 const int p0 = E.pos();
@@ -281,6 +292,11 @@ int main(int argc, char** argv) {
             uint64_t h = 1469598103934665603ull;
             for (int i = 0; i < ng; ++i) { h ^= (uint32_t) gen[i]; h *= 1099511628211ull; }
             std::printf("generated %d tokens, stream hash %016llx\n", ng, (unsigned long long) h);
+            if (logit_hash) {
+                uint64_t lh = 1469598103934665603ull;
+                for (const auto& [q, v] : ehash) { lh ^= v + (uint64_t) q; lh *= 1099511628211ull; }
+                std::printf("logit hash over %zu positions: %016llx\n", ehash.size(), (unsigned long long) lh);
+            }
             size_t fr = 0, tot = 0;
             cudaMemGetInfo(&fr, &tot);
             std::printf("VRAM free at the end: %.0f MiB of %.0f MiB\n", fr / 1048576.0, tot / 1048576.0);

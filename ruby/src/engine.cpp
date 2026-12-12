@@ -127,6 +127,9 @@ struct Engine::Impl {
         k::mmq_run(type, J, c, st);
     }
     static constexpr int tc_min = 16;
+    // fast decode: the non-exact decode kernels (RUBY_TC=0 or RUBY_DEC_FAST=0: the exact ones, for lockstep)
+    const bool dec_fast = (!std::getenv("RUBY_TC") || std::atoi(std::getenv("RUBY_TC")) != 0) &&
+                          (!std::getenv("RUBY_DEC_FAST") || std::atoi(std::getenv("RUBY_DEC_FAST")) != 0);
     std::pair<const void*, const float*> tg_img(const float* x, int64_t K, int nt) {
         const auto key = std::make_pair(x, K * nt);
         auto it = tgc.find(key);
@@ -146,6 +149,9 @@ struct Engine::Impl {
     }
     std::map<std::pair<const float*, int64_t>, const int8_t*> q8kic;   // Q8_K integer images (mmvk)
     bool mmvk_shared = !std::getenv("RUBY_MMVK_SHARED") || std::atoi(std::getenv("RUBY_MMVK_SHARED")) != 0;
+    // decode small-kernel fusions (bit-identical): the MoE input's Q8_K image by hc_pre, the combine into hc_post
+    bool fuse_small = !std::getenv("RUBY_FUSE_SMALL") || std::atoi(std::getenv("RUBY_FUSE_SMALL")) != 0;
+    struct PostFuse { const float* res = nullptr; const float* inj = nullptr; int64_t is = 0; float* X = nullptr; } post_fuse;
     bool post_norm = std::getenv("RUBY_POSTNORM") && std::atoi(std::getenv("RUBY_POSTNORM")) != 0;   // neutral: hc x R blocks only
     bool publish_fused = !std::getenv("RUBY_PUBFUSE") || std::atoi(std::getenv("RUBY_PUBFUSE")) != 0;
     unsigned* d_pubcnt = nullptr;   // per layer: the router-publish kernel's finished-rows counter
@@ -391,7 +397,7 @@ struct Engine::Impl {
     // hyper-connection mixer on R residuals [R][hc][n_embd] -> mixed [R][n_embd]; inject[0] (row 0's) when wanted
     // xn_pre: X's norm already made (hc_post_norm)
     float* hc_mix(const float* X, const W& wn, const W& wdown, const W& wup, int R, float** inject,
-                  float* xn_pre = nullptr) {
+                  float* xn_pre = nullptr, bool q8k = false) {   // q8k: also mixed's Q8_K integer image (the MoE's)
         const int ne = hp.n_embd, hc = hp.hc, hd = hp.hc_dim(), lr = hp.hc_lr;
         float* xn = xn_pre;
         if (!xn) {
@@ -407,7 +413,12 @@ struct Engine::Impl {
         float* gate = A.f((int64_t) R * hd);
         mv(wup, lo, gate, R);
         float* mixed = A.f((int64_t) R * ne);
-        k::hc_pre_rows(xn, gate, mixed, ne, hc, R, st, q81_for(mixed, (int64_t) R * ne));
+        int8_t* kq = nullptr;
+        if (q8k && fuse_small && ne % 256 == 0) {
+            kq = (int8_t*) A.raw((size_t) R * ne + (size_t) R * ne / 256 * 4);
+            q8kic.emplace(std::make_pair((const float*) mixed, (int64_t) R * ne), kq);
+        }
+        k::hc_pre_rows(xn, gate, mixed, ne, hc, R, st, q81_for(mixed, (int64_t) R * ne), kq);
         return mixed;
     }
 
@@ -435,7 +446,7 @@ struct Engine::Impl {
         } else {
             k::conv_window_silu(S_conv(il), convlog[il], d_commit, qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, st);
             k::gdn_window_fused(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv,
-                                Hk, Dh, R, hp.eps / Dh, 1.0f / std::sqrt((float) Dh), st);
+                                Hk, Dh, R, hp.eps / Dh, 1.0f / std::sqrt((float) Dh), st, dec_fast);
         }
         float* fin = A.f((int64_t) R * vd);
         k::gated_norm(ov, f(L.ssm_norm), qkvz + cd, nq, Hv, fin, Dh, Hv * R, hp.eps, st, q81_for(fin, (int64_t) R * vd));
@@ -507,7 +518,7 @@ struct Engine::Impl {
                                    f(L.idx_q_norm), posarr + b, n, Hi, Di, hp.rope_dims, hp.rope_base, hp.eps, qtmp, qip,
                                    qsc, qs, st);
             k::attention_rows_h(qn + (int64_t) b * qn_, K[il], V[il], ov + (int64_t) b * qn_, posarr + b, o.max_ctx, H,
-                                Hkv, Dh, 1.0f / std::sqrt((float) Dh), n, st, 8, qs);
+                                Hkv, Dh, 1.0f / std::sqrt((float) Dh), n, st, 8 | (dec_fast ? 16 : 0), qs);
         }
         float* go = A.f(R * qn_);
         k::sigmoid_mul(ov, g, go, R * qn_, st, q81_for(go, R * qn_));
@@ -651,6 +662,13 @@ struct Engine::Impl {
         if (handoff) {
             cres = A.f((int64_t) nj * ne);
             k::box_wait_copy(moe_box[il].d, cpu, moe_box[il].pd + mres_off, cres, (size_t) ne * 4, nj, st);
+        }
+        if (post_fuse.X) {   // the combine writes the hc_post residual (the caller's post)
+            k::moe_combine_post(dn, cres, cpu, wts, sd, sgl, R, kx, ne, hp.hc, post_fuse.res, post_fuse.inj, post_fuse.is,
+                                post_fuse.X, st);
+            float* X = post_fuse.X;
+            post_fuse = {};
+            return X;
         }
         k::moe_combine_logit(dn, cres, cpu, wts, sd, sgl, out, R, kx, ne, st);
         return out;
@@ -1358,11 +1376,17 @@ struct Engine::Impl {
             float* bo = hp.recurrent[il] ? gdn(il, xm, R) : attn(il, xm, R, d_vpos);
             const int64_t is0 = inj_stride;
             float* Xa = post(X, bo, inj0[0], is0, &L.hc_ffn_norm);
-            float* xf = hc_mix(Xa, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, R, inj1.data(), xn_next);
+            float* xf = hc_mix(Xa, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, R, inj1.data(), xn_next, true);
             const int64_t is1 = inj_stride;
-            float* fo = moe(il, xf, R, true);
             const bool more = il + 1 < hp.n_layer && il + 1 != hp.ple_layer;
-            X = post(Xa, fo, inj1[0], is1, more ? &m.layers()[il + 1].hc_attn_norm : nullptr);
+            if (fuse_small && !(more && post_norm)) {   // moe's combine writes the post residual
+                post_fuse = {Xa, inj1[0], is1, A.f((int64_t) R * hd)};
+                X = moe(il, xf, R, true);
+                xn_next = nullptr;
+            } else {
+                float* fo = moe(il, xf, R, true);
+                X = post(Xa, fo, inj1[0], is1, more ? &m.layers()[il + 1].hc_attn_norm : nullptr);
+            }
         }
         k::copy_rows(X, hd, h_win, hd, hd, R, st);
         if (head) {

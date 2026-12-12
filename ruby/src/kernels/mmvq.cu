@@ -70,8 +70,8 @@ struct Segs {
 // mul_mat_vec_q<type, 1, false, small_k> with NC columns and RPB rows per block. A row's arithmetic depends only on
 // nwarps (the k-loop's thread mapping and the reductions), not on RPB or the grid, so any RPB gives llama.cpp's bits;
 // RPB is chosen for speed (more independent loads per thread). Rows past the end read the last row (not stored).
-template <ggml_type type, int NC, int RPB>
-__launch_bounds__(nwarps_for(type) * 32, 1) __global__
+template <ggml_type type, int NC, int RPB, int MINB = 1>
+__launch_bounds__(nwarps_for(type) * 32, MINB) __global__
 void k_mmvq(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y, int ntok) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
@@ -227,7 +227,9 @@ void check(const char* what) {
 }
 
 // rows per block: llama.cpp's (1, or nwarps when small_k) unless RUBY_MMVQ_RPB overrides (tuning), or the tuned table
-int g_rpb_override = -1;
+int g_rpb_override = std::getenv("RUBY_MMVQ_RPB") ? std::atoi(std::getenv("RUBY_MMVQ_RPB")) : -1;
+// decode (one tile of NC columns): blocks per SM the launch bounds ask for (registers capped; bit-identical)
+int g_mmvq_minb = std::getenv("RUBY_MMVQ_MINB") ? std::atoi(std::getenv("RUBY_MMVQ_MINB")) : 6;
 int rpb_for(ggml_type type, int64_t ncols, int64_t nrows) {
     if (g_rpb_override > 0) return g_rpb_override;
     // measured (ruby-qcheck --mmvq-tune, results/mmvq-tune.txt): every choice is bit-identical, this is speed only
@@ -251,8 +253,8 @@ int rpb_for(ggml_type type, int64_t ncols, int64_t nrows) {
 // one add.ftz of +0 (flushing subnormals, -0 -> +0) is kept here. Same value per row as k_mmvq.
 __device__ __forceinline__ float add_ftz(float a, float b) { float r; asm("add.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
 
-template <ggml_type type, int NC, int WPR, int RW>
-__launch_bounds__(128, 1) __global__
+template <ggml_type type, int NC, int WPR, int RW, int MINB = 1>
+__launch_bounds__(128, MINB) __global__
 void k_mmvq_narrow(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y,
                    int ntok) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
@@ -335,8 +337,15 @@ void launch_r(const Segs& sg, int64_t ncols, int stride_row, const void* yq, int
         else k_mmvq_w<type, NC, RPB, 3><<<g, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
         return;
     }
-    k_mmvq<type, NC, RPB><<<(unsigned) sg.blk_end[sg.n - 1], dim3(32, nwarps_for(type)), 0, s>>>(
-        sg, (const block_q8_1*) yq, (int) ncols, stride_row, (int) (ncols / QK8_1), ntok);
+    const unsigned nb = (unsigned) sg.blk_end[sg.n - 1];
+    const dim3 bl(32, nwarps_for(type));
+    const block_q8_1* y = (const block_q8_1*) yq;
+    const int scy = (int) (ncols / QK8_1);
+    switch (g_mmvq_minb) {
+        case 6: k_mmvq<type, NC, RPB, 6><<<nb, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok); break;
+        case 4: k_mmvq<type, NC, RPB, 4><<<nb, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok); break;
+        default: k_mmvq<type, NC, RPB, 1><<<nb, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
+    }
 }
 int g_narrow_rw = std::getenv("RUBY_MMVQ_NRW") ? std::atoi(std::getenv("RUBY_MMVQ_NRW")) : 4;   // rows per warp (1, 2, 4)
 bool g_narrow = !std::getenv("RUBY_MMVQ_NARROW") || std::atoi(std::getenv("RUBY_MMVQ_NARROW")) != 0;
@@ -362,7 +371,10 @@ void launch(Segs sg, int64_t ncols, size_t row_bytes, const void* yq, int rpb, i
         const dim3 grid((unsigned) acc), block(32, 4);
         const block_q8_1* y = (const block_q8_1*) yq;
         const int scy = (int) (ncols / QK8_1);
-#define NARROW(W_, R_) if (wpr == W_ && rw == R_) k_mmvq_narrow<type, NC, W_, R_><<<grid, block, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
+        static const int nminb = std::getenv("RUBY_NARROW_MINB") ? std::atoi(std::getenv("RUBY_NARROW_MINB")) : 4;
+#define NARROW(W_, R_) if (wpr == W_ && rw == R_) { if (nminb == 4) k_mmvq_narrow<type, NC, W_, R_, 4><<<grid, block, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok); \
+    else if (nminb == 6) k_mmvq_narrow<type, NC, W_, R_, 6><<<grid, block, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok); \
+    else k_mmvq_narrow<type, NC, W_, R_><<<grid, block, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok); }
         NARROW(1, 1) NARROW(1, 2) NARROW(1, 4) NARROW(2, 1) NARROW(2, 2) NARROW(2, 4)
 #undef NARROW
         check("mmvq_narrow");

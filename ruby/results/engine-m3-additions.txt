@@ -365,3 +365,55 @@ Series (prefill, decode residency after):
   20k 22.91 s =  894 tok/s, 94.98%   (was 702)
   64k 79.09 s =  829 tok/s, 93.04%   (was 641; chunks 303 -> 435)
 Decode unchanged: 134 / 123 / 93.5 tok/s.
+
+== M5.3 decode, items 1-2 (2026-12-12, uncommitted) ==
+Profile (nsys, 20 graph windows after an untraced prefill; nsys inflates: 2k 23.2 vs 20.1 ms, 64k 33.8 vs 26.7):
+  weight mat-vecs 14.6 ms/window at both lengths; QSA score 0.49 / 5.59; CPU-expert box waits 0.68 / 4.46 (profiled);
+  attention scores + V.p 2.54 / 2.72; small kernels ~1.8; GDN window 0.97; router 0.55; QSA select+list 0.25 / 0.78.
+1. k_qsa_score_co (exact): key tiles staged in shared memory, coalesced, up to 4 rows a block (keys read once);
+   per-head sums in the same order: logit hash over 156 decode positions identical to k_qsa_score (RUBY_QSA_CO=0 old).
+   64k 466 -> 54 us a layer.
+2. Fast decode attention (RUBY_DEC_FAST, on unless RUBY_TC=0 / RUBY_DEC_FAST=0): k_attn_scores_fast (warp per 8
+   entries, 16-byte K loads, 8-head transpose-reduce), k_attn_pv_fast (fp32 sums of fp16 V x fp32 probabilities,
+   32 cell splits) + k_attn_pv_sum. vs the exact (llama-fp16-chain) path: max rel diff 5e-4 (RUBY_FAST_DBG=4).
+   2k: scores 53 -> 26 us, V.p 159 -> 23 us a layer.
+   KL gate (doc) exact / fast, three prefill chunkings: 510: 6.25e-3/0.058 vs 6.81e-3/0.117; 150: 6.08e-3/0.074 vs
+   6.56e-3/0.091; 300: 6.48e-3/0.088 vs 5.98e-3/0.066 (noise-dominated; fast avg p99 0.091 vs 0.073).
+   Lockstep RUBY_TC=0: 0 differ.
+Unprofiled CPU-expert stall (RUBY_BOX_STATS, device globaltimer): 2k 0.02 ms/window, 64k 0.14 (+0.03 ack): the nsys
+  4.5 ms was the profiler slowing the CPU side.
+Decode (while mode, 200 tokens): 2k 20.1 -> 18.0 ms/window (135 -> 150 tok/s); 64k 26.7 -> 20.6 (93.5 -> 122.7 tok/s).
+
+== M5.3 items 4, 5 (router), 6 (2026-12-12, uncommitted) ==
+4. Weight mat-vecs (bit-identical: logit hash unchanged): k_mmvq launch bounds 6 blocks/SM (RUBY_MMVQ_MINB, was 1:
+   152 regs, 15% occupancy), k_mmvq_narrow 4 (RUBY_NARROW_MINB), k_mmvk_multi MMVK_MINB 5 -> 4 with 2 row chunks a
+   block (RUBY_MMVK_G). RUBY_MMVQ_RPB now read from the environment. 2k 18.0 -> 16.56 ms/window.
+   (The once-a-window 131 us k_mmvw is the PLE key/value, 40 MB of BF16 at ~305 GB/s: not a target.)
+5. Router (bit-identical): top-k by per-warp maxima then a warp-0 merge (was a 256-wide rank count); the handoff's
+   ack/door read at kernel start (PCIe round trip under the softmax), float4 copies, W/pos written by block 0 before
+   its fence. 16.3 -> 12.6 us a launch. (A version without the door fences was faster, 11.1 us, but the plan wait reads
+   the door from host memory: both fences kept.)
+   RUBY_POSTNORM=1 (fused hc_post + norm) measured again: slower and not bit-identical; stays off.
+6. GDN window, fast decode only (RUBY_GDN_FS, RUBY_GDN_FS_P): k_gdn_window_fs, each state row over 2 threads (coalesced
+   float4s, 128 regs, one 256-thread block a head so the head's commit log is read and rewritten in one block; a
+   4-blocks-a-head split raced on the log). ncu 36 -> 25 us, now DRAM-bound (247 GB/s, 71%): 2 MB of state read and
+   written per layer per window.
+   QSA select (bit-identical; lockstep 0 differ): warp-aggregated histogram atomics (__match_any), warp-parallel
+   threshold scan, keys in registers (nv <= 16k), shuffle scans of the warp counts, and the gather list made in the
+   marking pass (k_qsa_list no longer launched; RUBY_QSA_SELLIST=0 / RUBY_QSA_SEL_OLD=1 for the old ones).
+   32k: select 35-41 -> 21-24 us, list 12.7 us -> 0.
+64k streams now vary run to run (residency 88-94%): the router's timing moves the CPU plans and tier swaps, and a CPU
+expert is not bit-identical to the GPU's. RUBY_PUBFUSE=0 runs come out alike (2.53 tok/window both). Lockstep (eager)
+0 differ.
+KL gate (doc, fast decode, everything on): 510: 6.80e-3 / p99 0.0999 / top1 96.7%; 150: 6.41e-3 / 0.070 / 97.3%;
+300: 6.09e-3 / 0.058 / 97.3% (avg p99 0.076; exact decode avg 0.073; llama.cpp 6.86e-3 / 0.100).
+Decode (while mode, 200 tokens): 2k 16.06 ms/window, 165.8 tok/s (2.66 tok/window); 64k 18.70-18.74 ms/window,
+130-134 tok/s (2.43-2.51), 3 runs. M5.3 start: 2k 20.1 ms / 135 tok/s; 64k 26.7 ms / 93.5 tok/s.
+5 (rest). Small-kernel fusions (bit-identical: logit hash unchanged; lockstep RUBY_TC=0 0 differ; RUBY_FUSE_SMALL=0
+   off): e_hc_pre_q8k makes the routed experts' Q8_K integer image of the FFN mix (k_act_q8_K's first-largest-|x|
+   arithmetic, one 256-value block per block); k_moe_combine_post writes the hc_post residual from the combine.
+   2k 16.00-16.08 -> 15.93-15.99 ms/window (6 interleaved pairs, fused lower in every pair, ~0.05 ms).
+   scale_silu not fused: its Q8_1 image spans the producer's blocks, and in the consumer every one of 512 blocks
+   would redo it.
+ruby-cli (code prompt, --no-think, ctx 8192, cap 2048): T0.7 seeds 1/2/3: 172.4 / 172.3 / 171.0 tok/s (2049 tokens,
+   capped / 970 EOS / 1734 EOS); greedy 179.4 tok/s (1816, EOS). Prompt 54 tokens 0.56 s. (M4a: 156-164 tok/s.)

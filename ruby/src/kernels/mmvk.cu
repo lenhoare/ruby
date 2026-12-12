@@ -17,7 +17,7 @@
 #include "ggml-cuda/vecdotq.cuh"
 
 #ifndef MMVK_MINB
-#define MMVK_MINB 5
+#define MMVK_MINB 4
 #endif
 namespace ruby::k {
 namespace {
@@ -575,7 +575,7 @@ void mmvk_ptrs_shared(int type, const void* const* ptrs, int njobs, int64_t nrow
     }
     if (ncols % 256 || ncols < 256) throw std::runtime_error("mmvk: ncols must be a multiple of 256");
     static const int mnr = std::getenv("RUBY_MMVK_MNR") ? std::atoi(std::getenv("RUBY_MMVK_MNR")) : 2;
-    static const int G = std::getenv("RUBY_MMVK_G") ? std::atoi(std::getenv("RUBY_MMVK_G")) : 1;
+    static const int G = std::getenv("RUBY_MMVK_G") ? std::atoi(std::getenv("RUBY_MMVK_G")) : 2;
     const int nsub = (int) (ncols / 32), L = mmvk_lanes(nsub), rows_per_block = 8 * (32 / L) * mnr;
     const int nbx = (int) ((nrows + rows_per_block - 1) / rows_per_block);
     const dim3 grid((unsigned) ((nbx + G - 1) / G), njobs * (ptrs2 ? 2 : 1));

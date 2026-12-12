@@ -44,6 +44,10 @@ void expert_ptrs(const int* ids, int n, const void* const* table, const void** p
 // out[t] = sum_s (src * w[t][s]) + sd[t] * sg[t], in router order, each product and sum rounded (the reference's
 // scale-then-add); src = cres[t][s] where cpu[t][s], else dn[t][s]. dn, cres [W][k][ne]
 // moe_combine with the shared expert's gate given as its logit (the sigmoid applied inside)
+// moe_combine_logit then hc_post_rows(res, out, inj, inj_stride, X): the residual X [W][hc][ne] directly
+void moe_combine_post(const float* dn, const float* cres, const int* cpu, const float* w, const float* sd,
+                      const float* sg_logit, int W, int k, int ne, int hc, const float* res, const float* inj,
+                      int64_t inj_stride, float* X, cudaStream_t s);
 void moe_combine_logit(const float* dn, const float* cres, const int* cpu, const float* w, const float* sd,
                        const float* sg_logit, float* out, int W, int k, int ne, cudaStream_t s);
 void moe_combine(const float* dn, const float* cres, const int* cpu, const float* w, const float* sd, const float* sg,
@@ -69,6 +73,8 @@ void box_publish(BoxHead* b, const float* src_f, float* dst_f, int64_t nf, const
 void box_publish_toks(BoxHead* b, const int* toks, const int* pos, int back, int W, int* dst, cudaStream_t s);
 // wait for the answer, then copy rows of row_bytes (a multiple of 16) from the mapped payload to device memory.
 // mask (nullable): only rows with mask[r] wait and copy; with no such row the GPU does not wait at all.
+// the box waits' device-side spin: ns plan, ns ack, spun waits plan, ack (reset: zeroed after)
+void box_spin_read(double* out4, bool reset);
 void box_wait_copy(const BoxHead* b, const int* mask, const void* src, void* dst, size_t row_bytes, int rows,
                    cudaStream_t s, bool plan = false);   // plan: wait for the plan word instead of the ack
 // tok[0] = vmap[idx[0]] (the reduced draft head's winner back to a token id)

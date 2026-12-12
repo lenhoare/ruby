@@ -83,7 +83,7 @@ void dconv_window(float* hist, float* log, const int* n_commit, const float* x, 
 // head, v = cs[t * cd + 2 kd ..]; beta, log decay from ba [W][2 H] (gdn_gate_rows). D = 128.
 void gdn_window_fused(float* S, float* logk, float* logd, float* logg, const int* n_commit, const float* cs, int64_t cd,
                       int kd, const float* ba, const float* dt_bias, const float* a, float* out, int H, int Hk, int D,
-                      int W, float eps, float qsc, cudaStream_t s);
+                      int W, float eps, float qsc, cudaStream_t s, bool fast = false);
 void gdn_window(float* S, float* logk, float* logd, float* logg, const int* n_commit, const float* q, const float* k,
                 const float* v, int v_stride, const float* g, const float* beta, float* out, int H, int Hk, int D, int W,
                 cudaStream_t s);
@@ -142,7 +142,9 @@ void act_rows(Act a, const float* x, int64_t xs, float* y, int64_t ys, int64_t n
 // hc_post_rows, then rms_norm_rows of its R * hc rows with weight row (row % hc) into xn (+ its Q8_1 image yq)
 void hc_post_norm_rows(const float* res, const float* bo, const float* inject, int64_t inj_stride, float* out,
                        const float* w, float* xn, void* yq, int n_embd, int hc, int R, float eps, cudaStream_t s);
-void hc_pre_rows(const float* xn, const float* gate, float* mixed, int n_embd, int hc, int R, cudaStream_t s, void* yq = nullptr);
+// kq: also the Q8_K integer image of mixed (int8 values [R * n_embd], then the block scales), as act_q8_K_int's
+void hc_pre_rows(const float* xn, const float* gate, float* mixed, int n_embd, int hc, int R, cudaStream_t s, void* yq = nullptr,
+                 int8_t* kq = nullptr);
 void hc_post_rows(const float* res, const float* bo, const float* inject, int64_t inj_stride, float* out, int n_embd, int hc,
                   int R, cudaStream_t s);
 void rope_neox_rows(float* x, int64_t xs, int rows, int D, int n_rot, const int* pos, float base, int R, cudaStream_t s);
