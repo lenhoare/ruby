@@ -343,6 +343,7 @@ private:
             std::fprintf(stderr, "  [cache] KV rows 0..%d to host (%.0f MiB, %.0f ms)\n", need,
                          blob->data.size() / 1048576.0, since(t0) * 1000);
         // entries still on the device past start whose tokens the device does not hold: unusable
+        E.flush_saves();
         entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
                                       [&](const std::shared_ptr<Entry>& e) { return !e->kv && !prefix_of(e->hist, e->pos, dev_); }),
                        entries_.end());
@@ -369,7 +370,7 @@ private:
             if (e->pos == p && prefix_of(e->hist, p, h)) { e->used = ++tick_; return; }   // already there
         auto e = std::make_shared<Entry>();
         e->fixed.kv = false;
-        E.save(e->fixed);
+        E.save(e->fixed, true);   // lands in the background (by the next snapshot call or flush_saves)
         e->pos = p;
         e->hist = std::move(h);
         e->used = ++tick_;
@@ -393,6 +394,7 @@ private:
         const size_t cap = (size_t) (cfg.cache_gib * 1073741824.0);
         while (!entries_.empty() && ((int) entries_.size() > cfg.max_entries || bytes() > cap)) {
             auto it = std::min_element(entries_.begin(), entries_.end(), [](auto& a, auto& b) { return a->used < b->used; });
+            E.flush_saves();   // (a pending snapshot's entry must not be erased under it)
             entries_.erase(it);
         }
     }
@@ -457,6 +459,17 @@ private:
                 pick = e;
                 use_live = false;
             }
+        static const bool stime = std::getenv("RUBY_SRV_TIMING") && std::atoi(std::getenv("RUBY_SRV_TIMING")) != 0;
+        auto tm = clk::now();
+        std::string tl;
+        auto lap = [&](const char* what) {
+            if (!stime) return;
+            char b[64];
+            std::snprintf(b, sizeof b, " %s %.1f", what, since(tm) * 1000);
+            tl += b;
+            tm = clk::now();
+        };
+        lap("tokenize+match");
         if (pick) restore(*pick);
         else if (!use_live) {
             E.reset_session();
@@ -470,16 +483,24 @@ private:
         // its last token (a resent or regenerated request), the prompt
         int at = best;
         if (rt.sys_end - at >= 64 && rt.sys_end < P - 1 && !find_entry(rt.sys_end, toks)) {
+            lap("restore");
             if (!run_span(toks, at, rt.sys_end, &j)) return cancelled(j, t0);
+            lap("sys-span");
             add_entry("system prompt");
+            lap("sys-snap");
             at = rt.sys_end;
         }
+        lap("restore/sys");
         if (P - 1 > at) {
             if (!run_span(toks, at, P - 1, &j)) return cancelled(j, t0);
+            lap("span");
             add_entry("prompt");
+            lap("snap");
             at = P - 1;
         }
         if (!run_span(toks, at, P, &j)) return cancelled(j, t0);
+        lap("last");
+        if (stime) std::fprintf(stderr, "  [timing] ms%s\n", tl.c_str());
         if (j.cancel) return cancelled(j, t0);
         j.t_prompt = since(t0);
         // generate

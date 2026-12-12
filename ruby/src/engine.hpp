@@ -88,7 +88,10 @@ public:
     void set_sampling(const Sampling& s);
     int max_ctx() const;
     std::vector<int32_t> history() const;   // tokens 0..pos() (the last one pending)
-    void save(Snapshot& s);
+    // deferred: the state is copied on the device now and lands in s.data in the background (by the next snapshot
+    // call, a wide extend, or flush_saves(); s must live until then)
+    void save(Snapshot& s, bool deferred = false);
+    void flush_saves();
     void load(const Snapshot& s);
     // the KV (and QSA key) rows [0, rows) alone, as one blob (prefix caches share them between snapshots saved
     // without KV: generation only writes rows >= the position it starts at). load_kv: the first rows of a blob saved

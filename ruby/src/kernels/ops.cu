@@ -1604,7 +1604,11 @@ void attn_launch(const float* q, const KT* K, const KT* V, float* out, int T0, c
     if (qsel.list && (H / Hkv) % 8) throw std::runtime_error(std::string(what) + ": QSA gather needs H / Hkv % 8 == 0");
     const int Tcap = std::max(qsel.list ? std::min(T_max, qsel.lcap * qsel.kpool) : T_max, 1);
     const int Tc = (Tcap + 255) / 256 * 256;   // Tc: rows padded to 256 cells
-    AttnScratch& a = attn_scratch((size_t) R * H * Tc * 3 / 2 + 64, (size_t) std::max({kAttnG, kAttnGg, kPvS}) * R * H * D, (size_t) std::max(R * H, 64), s);
+    // the partial sums: kPvS splits only for the fast decode V.p (a few rows); wide prefill calls this with a chunk's
+    // rows, and the scratch only grows (a 32-split buffer for 500 rows would hold ~0.5 GiB of VRAM for good)
+    const bool pv_fast_rows = (flags & 16) && (H / Hkv) * R <= kAQ;
+    const int nparts = pv_fast_rows ? std::max({kAttnG, kAttnGg, kPvS}) : std::max(kAttnG, kAttnGg);
+    AttnScratch& a = attn_scratch((size_t) R * H * Tc * 3 / 2 + 64, (size_t) nparts * R * H * D, (size_t) std::max(R * H, 64), s);
     const int64_t qs = (int64_t) H * D;
     static const bool old = std::getenv("RUBY_ATTN_OLD") && std::atoi(std::getenv("RUBY_ATTN_OLD")) != 0;
     if (!old && (H / Hkv) * R <= kAQ && D % 32 == 0 && Hkv * D / 32 <= 64) {

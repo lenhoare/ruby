@@ -417,3 +417,26 @@ Decode (while mode, 200 tokens): 2k 16.06 ms/window, 165.8 tok/s (2.66 tok/windo
    would redo it.
 ruby-cli (code prompt, --no-think, ctx 8192, cap 2048): T0.7 seeds 1/2/3: 172.4 / 172.3 / 171.0 tok/s (2049 tokens,
    capped / 970 EOS / 1734 EOS); greedy 179.4 tok/s (1816, EOS). Prompt 54 tokens 0.56 s. (M4a: 156-164 tok/s.)
+ruby-server (M5 build, -c 65536, 127.0.0.1:8080): server_test.py 22/22 PASS; smoke53.py (scratchpad): streamed
+   tool_calls (deltas -> valid call, finish tool_calls), two parallel calls in one stream, streamed tool-result turn
+   (361 prompt, 315 cached with reasoning_content echoed; 245 = the prompt snapshot without it), 36836-token prompt
+   (engine.cpp source) answered correctly, turn 2 36874 prompt / 36840 cached, TTFT 0.57 s.
+   Open: server prefill slower than ruby-engine's: 2022 tok 4.14 s (489 tok/s), 36836 tok 60.0 s (614 tok/s) vs the
+   bench's 846-894 tok/s; and a ~0.5 s floor on prompts with any new tokens (e.g. 246 tok, 245 cached: 0.59 s).
+
+ruby-server prefill fixes (after the M5 smoke test; -c 65536, 127.0.0.1:8080)
+- wide staging is adaptive: spans < 128 tokens (RUBY_WIDE_STAGE_MIN) read their routed missing experts from mapped
+  host memory instead of staging every missing expert (~0.34 s fixed); wide_tables: one sync instead of 41
+- one staging buffer when the second costs chunk rows (RUBY_WIDE_NB=1|2 to force): 20k prompt at ctx 65536
+  33.2 s (chunk 132) -> 22.6 s (chunk 477)
+- spans < 48 tokens (RUBY_WIDE_MIN) use the WHILE graph of W-token passes, not wide
+- the host-driven prefill passes (first/last of an extend, 1-token extends) run as graphs keyed by (rows, head),
+  captured on a shape's second use: 1-token pass 16-18 -> 12-13 ms
+- snapshots via a pinned bounce buffer; server prompt snapshots are deferred (device copy + background D2H, landed
+  on the next snapshot call / wide extend / eviction): -22 ms per request (78 MiB of recurrent state)
+- attention partial-sum scratch sized by path (the 32-split only for decode rows)
+- server results: server_test 22/22 PASS; smoke53b PASS (tool result turn 315 of 361 cached, first delta 0.27 s);
+  smoke53: tool calls PASS, parallel calls PASS, long prompt 36720 tok fresh 42.3 s = 868 tok/s (was 694),
+  turn 2 TTFT 0.29 s (was 0.52-0.57); its "tool result turn" FAIL is the known no-reasoning-echo test artifact
+- cached turns: snapshot hit + 1 token 0.03-0.06 s; 15-30 new tokens 0.15-0.24 s (was ~0.5); 45-90 new 0.27-0.38 s
+- RUBY_TC=0 lockstep 0 differ (306); RUBY_DEC_FAST=0 logit hash 6fb90ab9d0b5cfeb unchanged

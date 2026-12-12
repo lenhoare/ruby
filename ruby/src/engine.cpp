@@ -199,6 +199,38 @@ struct Engine::Impl {
     std::vector<std::pair<void*, size_t>> fixed_state;   // per-sequence state of fixed size (snapshots, reset)
     cudaGraphExec_t g_round = nullptr, g_while = nullptr;
     cudaGraphExec_t g_prefill = nullptr;   // WHILE graph of full prefill passes (no head)
+    // the host-driven prefill passes (an extend's first and last, the 1-token extends): graphs by (rows, head),
+    // captured on a shape's second use (the first one converts small weights)
+    std::map<int, cudaGraphExec_t> g_pass;
+    std::set<int> pass_seen;
+    void drop_pass_graphs() { for (auto& [k_, g] : g_pass) cudaGraphExecDestroy(g); g_pass.clear(); }
+    uint8_t* snap_pin = nullptr;   // pinned bounce buffer for snapshots (pageable copies are slower)
+    size_t snap_pin_cap = 0;
+    // a deferred snapshot: the state copied to snap_dev (freed once landed: prefill sizes its chunk from free VRAM),
+    // then to snap_pin on st_snap, then into snap_pend->data
+    Snapshot* snap_pend = nullptr;
+    uint8_t* snap_dev = nullptr;
+    size_t snap_pend_n = 0;
+    cudaStream_t st_snap = nullptr;
+    cudaEvent_t ev_snap = nullptr, ev_snap0 = nullptr;
+    void snap_land() {
+        if (!snap_pend) return;
+        ck(cudaEventSynchronize(ev_snap), "snapshot");
+        std::memcpy(snap_pend->data.data(), snap_pin, snap_pend_n);
+        snap_pend = nullptr;
+        cudaFree(snap_dev);
+        snap_dev = nullptr;
+    }
+    uint8_t* snap_bounce(size_t n) {
+        if (n > snap_pin_cap) {
+            if (snap_pin) cudaFreeHost(snap_pin);
+            snap_pin = nullptr;
+            snap_pin_cap = 0;
+            if (cudaHostAlloc((void**) &snap_pin, n, cudaHostAllocDefault) != cudaSuccess) { cudaGetLastError(); snap_pin = nullptr; return nullptr; }
+            snap_pin_cap = n;
+        }
+        return snap_pin;
+    }
     int *d_pf_end = nullptr, *d_zero = nullptr;
     bool pf_graph = !std::getenv("RUBY_PF_GRAPH") || std::atoi(std::getenv("RUBY_PF_GRAPH")) != 0;
     bool pf_head_all = std::getenv("RUBY_PF_HEAD") && std::atoi(std::getenv("RUBY_PF_HEAD")) != 0;   // old: head every pass
@@ -266,6 +298,10 @@ struct Engine::Impl {
         if (st_tier) cudaStreamSynchronize(st_tier);
         if (st_copy) cudaStreamSynchronize(st_copy);
         if (g_prefill) cudaGraphExecDestroy(g_prefill);
+        drop_pass_graphs();
+        if (st_snap) cudaStreamSynchronize(st_snap);
+        if (snap_dev) cudaFree(snap_dev);
+        if (snap_pin) cudaFreeHost(snap_pin);
         if (g_round) cudaGraphExecDestroy(g_round);
         if (g_while) cudaGraphExecDestroy(g_while);
         for (void* p : owned) cudaFree(p);
@@ -853,10 +889,13 @@ struct Engine::Impl {
         if (wst[0]) { ck(cudaStreamSynchronize(st_copy), "wide sync"); cudaFree(wst[0]); wst[0] = wst[1] = nullptr; wst_cap = 0; }
     }
     // the expert tables for the chunks: resident slots (the policy's), else the pinned host copy; MTP: its own
-    void wide_tables() {
+    // stage: copy the layers' missing experts into VRAM (a long span: nearly all of them are used); else the chunks
+    // read the routed ones from pinned host memory (a short span: few of them, once)
+    void wide_tables(bool stage) {
         const int nexp = hp.n_expert;
-        wide_tab_h.assign((size_t) 3 * nexp, nullptr);
-        static const bool stage_on = !std::getenv("RUBY_WIDE_STAGE") || std::atoi(std::getenv("RUBY_WIDE_STAGE")) != 0;
+        wide_tab_h.assign((size_t) hp.n_layer_all * 3 * nexp, nullptr);
+        static const bool stage_env = !std::getenv("RUBY_WIDE_STAGE") || std::atoi(std::getenv("RUBY_WIDE_STAGE")) != 0;
+        const bool stage_on = stage_env && stage;
         wide_nr.assign(hp.n_layer, {});
         size_t nmax = 0, bgx = 0, bux = 0, bdx = 0;
         for (int il = 0; il < hp.n_layer; ++il) {
@@ -907,14 +946,15 @@ struct Engine::Impl {
                              b + wst_d + k * (L.down_exps.t->nbytes / nexp)};
                     }
                 }
-                wide_tab_h[3 * e] = p.g;
-                wide_tab_h[3 * e + 1] = p.u;
-                wide_tab_h[3 * e + 2] = p.d;
+                const size_t o = (size_t) il * 3 * nexp;
+                wide_tab_h[o + 3 * e] = p.g;
+                wide_tab_h[o + 3 * e + 1] = p.u;
+                wide_tab_h[o + 3 * e + 2] = p.d;
             }
-            ck(cudaMemcpyAsync(wide_tab[il], wide_tab_h.data(), wide_tab_h.size() * sizeof(void*), cudaMemcpyHostToDevice, st),
-               "wide tables");
-            ck(cudaStreamSynchronize(st), "wide tables");
+            ck(cudaMemcpyAsync(wide_tab[il], wide_tab_h.data() + (size_t) il * 3 * nexp, (size_t) 3 * nexp * sizeof(void*),
+                               cudaMemcpyHostToDevice, st), "wide tables");
         }
+        ck(cudaStreamSynchronize(st), "wide tables");   // (one host table per layer: a single wait)
     }
     // ---- layer-major wide prefill: span tokens from position pb in chunks of R, layer by layer (every chunk through
     // layer l, then layer l + 1): a layer's missing experts are staged once per prompt. The residual stream of the
@@ -1963,6 +2003,20 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     const int n_in = (int) prompt.size(), W = E.Wn, hd = hp.hc_dim();
     const int p0 = pos(), P = p0 + n_in;   // P: positions after the input
     if (n_in < 1 || P + 2 * kMaxW + 16 > E.o.max_ctx) throw std::runtime_error("engine: the context is full");
+    // RUBY_EXTEND_LOG: a phase breakdown (each phase synced: for diagnosis only)
+    static const bool xlog = std::getenv("RUBY_EXTEND_LOG") && std::atoi(std::getenv("RUBY_EXTEND_LOG")) != 0;
+    using xclk = std::chrono::steady_clock;
+    auto xt = xclk::now();
+    std::string xs;
+    auto mark = [&](const char* what) {
+        if (!xlog) return;
+        cudaDeviceSynchronize();
+        const auto n = xclk::now();
+        char b[64];
+        std::snprintf(b, sizeof b, " %s %.1f", what, std::chrono::duration<double, std::milli>(n - xt).count());
+        xs += b;
+        xt = n;
+    };
     if (p0 > 0) {
         if (!E.hprev_ready) {   // h_{p0-1}: the last verify's row a-1
             E.reset();
@@ -1983,7 +2037,25 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
         E.reset();
         ck(cudaMemcpyAsync(E.d_win, prompt.data() + c0, (size_t) n * 4, cudaMemcpyHostToDevice, E.st), "prefill window");
         ck(cudaMemcpyAsync(E.d_pos, &pc, 4, cudaMemcpyHostToDevice, E.st), "prefill pos");
-        E.pf_pass(n, head);
+        const int key = n * 2 + (head ? 1 : 0);
+        if (E.pf_graph && !on_logits && !E.pf_head_all && E.pass_seen.count(key)) {
+            auto it = E.g_pass.find(key);
+            if (it == E.g_pass.end()) {
+                cudaGraph_t g;
+                ck(cudaStreamBeginCapture(E.st, cudaStreamCaptureModeThreadLocal), "capture");
+                E.reset();
+                E.pf_pass(n, head);
+                ck(cudaStreamEndCapture(E.st, &g), "capture end");
+                cudaGraphExec_t ex;
+                ck(cudaGraphInstantiateWithFlags(&ex, g, 0), "instantiate");
+                cudaGraphDestroy(g);
+                it = E.g_pass.emplace(key, ex).first;
+            }
+            ck(cudaGraphLaunch(it->second, E.st), "prefill pass");
+        } else {
+            E.pf_pass(n, head);
+            E.pass_seen.insert(key);
+        }
         ck(cudaMemcpyAsync(E.d_commit, &n, 4, cudaMemcpyHostToDevice, E.st), "prefill commit");
         sync();
         if (on_logits)
@@ -1993,12 +2065,20 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     // wide prefill (M5.2): the passes between the first and the last in chunks of many tokens (RUBY_WIDE=0: off)
     static const int wide_chunk = std::getenv("RUBY_WIDE") ? std::atoi(std::getenv("RUBY_WIDE")) : 510;
     int wch = wide_chunk / W * W;
-    bool wide = wch >= W && c_last > 2 * W;
+    // below RUBY_WIDE_MIN span tokens the WHILE graph of W-token passes is quicker (no chunk setup, no seed, CPU
+    // experts for the misses instead of host reads)
+    static const int wide_min = std::getenv("RUBY_WIDE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_MIN")) : 48;
+    bool wide = wch >= W && c_last > 2 * W && (c_last - W >= wide_min || !E.pf_graph || on_logits || E.pf_head_all);
     std::vector<int> wctx;   // the tokens from position p0 - back (-1 before 0), for the PLE rows
     const int back = hp.ple_ngram - 1;
+    // a short span reads its few routed missing experts from host memory: staging them all costs ~0.3 s (measured:
+    // 20 tokens 103 vs 327 ms, 60 tokens 223 vs 371, 200 tokens 572 vs 454)
+    static const int stage_min = std::getenv("RUBY_WIDE_STAGE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_STAGE_MIN")) : 128;
+    const bool wstage = c_last - W >= stage_min;
     if (wide) {
         // the chunk from the free VRAM: the arena (~0.62 MiB a row measured at 510 rows: 0.75 taken), the row buffers,
         // the expert staging (two layers' missing experts), a margin left free (RUBY_WIDE_MARGIN MiB)
+        E.snap_land();   // a deferred snapshot's device copy freed before the chunk is sized
         static const double margin = (std::getenv("RUBY_WIDE_MARGIN") ? std::atof(std::getenv("RUBY_WIDE_MARGIN")) : 128.0) * 1048576.0;
         if (!E.wb.base) {
             size_t nmax = 0, eb = 0;
@@ -2009,16 +2089,21 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
                 const Layer& L = E.m.layers()[il];
                 eb = std::max(eb, (size_t) ((L.gate_exps.t->nbytes + L.up_exps.t->nbytes + L.down_exps.t->nbytes) / hp.n_expert));
             }
-            double stage = 2.0 * (nmax + 16) * eb;
+            double stage = wstage ? 2.0 * (nmax + 16) * eb : 0.0;
             const double per_row = E.wide_row_bytes() + (4.0 * 1.25 + 1.0) * hd * 4 + 4.0 * hp.n_expert_used * hp.n_layer;
             size_t fr = 0, tot = 0;
             cudaMemGetInfo(&fr, &tot);
             double rows = ((double) fr - margin - stage - 32.0 * 1048576.0) / per_row;
             E.wst_nb = 2;
-            if (rows < 96) {   // one staging buffer: a bigger chunk
+            // one staging buffer when the second one costs chunk rows (a layer's copy is ~1% of its compute; a chunk
+            // of 132 rows instead of ~330 cost ~25%), or forced by RUBY_WIDE_NB
+            static const int nb_env = std::getenv("RUBY_WIDE_NB") ? std::atoi(std::getenv("RUBY_WIDE_NB")) : 0;
+            const double rows1 = ((double) fr - margin - stage / 2 - 32.0 * 1048576.0) / per_row;
+            const int span_rows = c_last - W;
+            if (wstage && (nb_env == 1 || (nb_env != 2 && (rows < 96 || (rows < wch && rows < span_rows && rows1 > 1.15 * rows))))) {
                 stage /= 2;
                 E.wst_nb = 1;
-                rows = ((double) fr - margin - stage - 32.0 * 1048576.0) / per_row;
+                rows = rows1;
             }
             if (rows < wch) wch = std::max(0, (int) rows) / W * W;
         }
@@ -2029,6 +2114,7 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
             wch = ((span + nch - 1) / nch + W - 1) / W * W;   // equal chunks (the last one seeds the cache)
         }
     }
+    mark("setup");
     if (wide) {
         try {
             E.wide_alloc(wch, (size_t) (E.wide_row_bytes() * wch) + (32u << 20));
@@ -2048,9 +2134,13 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     for (int c0 = 0; c0 < n_in;) {
         if (*E.abort_h) { E.prefilling = false; return false; }
         if (wide && c0 > 0 && c0 < c_last) {   // every pass up to the last, layer-major
-            E.wide_tables();   // the residency now (the eager pass admits and swaps experts)
+            mark("alloc+first");
+            E.wide_tables(wstage);   // the residency now (the eager pass admits and swaps experts)
+            mark("tables");
             E.wide_prefill(p0 + c0, c_last - c0, wch, std::vector<int>(wctx.begin() + c0, wctx.begin() + back + c_last));
+            mark("wide");
             E.wide_seed();     // before the last pass: decode starts from the prompt's residency
+            mark("seed");
             c0 = c_last;
             continue;
         }
@@ -2103,7 +2193,9 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
                      wch, E.wide_peak / 1048576.0, E.wb.cap / 1048576.0, E.wide_staged ? "on" : "off", (double) E.wst_nb * E.wst_cap / 1048576.0,
                      E.wide_copy_mb, fr / 1048576.0, E.wide_seed_copies, E.wide_seed_ms);
     }
+    mark("passes");
     if (wide && !std::getenv("RUBY_WIDE_KEEP")) { E.wide_free(); E.wide_host_free(); }
+    mark("free");
     // the token after the prompt, the first window and its drafts
     int am[8];
     ck(cudaMemcpy(am, E.d_am, sizeof(am), cudaMemcpyDeviceToHost), "prefill argmax");
@@ -2127,6 +2219,8 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     E.mtp_head(E.h_sel, E.d_win + 1);
     E.chain();
     sync();
+    mark("tail");
+    if (xlog) std::fprintf(stderr, "  [extend] %d tok at %d%s: ms%s\n", n_in, p0, wide ? " wide" : "", xs.c_str());
     return true;
 }
 
@@ -2205,6 +2299,7 @@ void Engine::set_sampling(const Sampling& s) {
         E.sampled = sm;
         if (E.g_round) { cudaGraphExecDestroy(E.g_round); E.g_round = nullptr; }
         if (E.g_while) { cudaGraphExecDestroy(E.g_while); E.g_while = nullptr; }
+        E.drop_pass_graphs();
     }
 }
 std::vector<int32_t> Engine::history() const {
@@ -2234,9 +2329,12 @@ static void qsa_rows(std::map<int, float*>& KR, std::map<int, float*>& KP, int D
     for (auto& [il, p] : KR) out.push_back({p, (size_t) D * 4 * n});
     for (auto& [il, p] : KP) out.push_back({p, (size_t) D * 4 * (n / kp)});
 }
-void Engine::save(Snapshot& s) {
+void Engine::flush_saves() { I->snap_land(); }
+void Engine::save(Snapshot& s, bool deferred) {
     Impl& E = *I;
+    E.snap_land();
     sync();
+    const auto ts0 = std::chrono::steady_clock::now();
     const int p = pos(), hd = E.hp.hc_dim();
     if (p > 0 && !E.hprev_ready) {   // h_{pos-1}: the last verify's row a-1
         E.reset();
@@ -2253,12 +2351,51 @@ void Engine::save(Snapshot& s) {
     }
     size_t total = 0;
     for (auto& pr : parts) total += pr.second;
-    s.data.resize(total);
     size_t at = 0;
-    for (auto& [ptr, n] : parts) {
-        ck(cudaMemcpy(s.data.data() + at, ptr, n, cudaMemcpyDeviceToHost), "snapshot");
-        at += n;
+    uint8_t* b = total <= ((size_t) 128 << 20) ? E.snap_bounce(total) : nullptr;
+    if (b && deferred && !s.kv) {
+        if (cudaMalloc((void**) &E.snap_dev, total) == cudaSuccess) {
+            if (!E.st_snap) {
+                ck(cudaStreamCreateWithFlags(&E.st_snap, cudaStreamNonBlocking), "stream");
+                ck(cudaEventCreateWithFlags(&E.ev_snap, cudaEventDisableTiming), "event");
+                ck(cudaEventCreateWithFlags(&E.ev_snap0, cudaEventDisableTiming), "event");
+            }
+            for (auto& [ptr, n] : parts) {
+                ck(cudaMemcpyAsync(E.snap_dev + at, ptr, n, cudaMemcpyDeviceToDevice, E.st), "snapshot");
+                at += n;
+            }
+            ck(cudaEventRecord(E.ev_snap0, E.st), "snapshot");
+            ck(cudaStreamWaitEvent(E.st_snap, E.ev_snap0, 0), "snapshot");
+            ck(cudaMemcpyAsync(b, E.snap_dev, total, cudaMemcpyDeviceToHost, E.st_snap), "snapshot");
+            ck(cudaEventRecord(E.ev_snap, E.st_snap), "snapshot");
+            s.pos = p;
+            s.history = history();
+            s.data.resize(total);
+            E.snap_pend = &s;
+            E.snap_pend_n = total;
+            return;
+        }
+        cudaGetLastError();
+        E.snap_dev = nullptr;
     }
+    s.data.resize(total);
+    if (b) {
+        for (auto& [ptr, n] : parts) {
+            ck(cudaMemcpyAsync(b + at, ptr, n, cudaMemcpyDeviceToHost, E.st), "snapshot");
+            at += n;
+        }
+        sync();
+        const auto tm = std::chrono::steady_clock::now();
+        std::memcpy(s.data.data(), b, total);
+        static const bool slog = std::getenv("RUBY_SNAP_LOG") != nullptr;
+        if (slog) std::fprintf(stderr, "  [snap] %.1f MiB in %zu parts, copy+sync to %.1f ms, memcpy %.1f ms\n", total / 1048576.0, parts.size(),
+                               std::chrono::duration<double, std::milli>(tm - ts0).count(),
+                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm).count());
+    } else
+        for (auto& [ptr, n] : parts) {
+            ck(cudaMemcpy(s.data.data() + at, ptr, n, cudaMemcpyDeviceToHost), "snapshot");
+            at += n;
+        }
     s.pos = p;
     s.history = history();
 }
@@ -2266,6 +2403,7 @@ void Engine::load(const Snapshot& s) {
     Impl& E = *I;
     if (s.pos < 0 || s.pos + 16 > E.o.max_ctx || (int) s.history.size() != s.pos + 1)
         throw std::runtime_error("engine: snapshot does not fit this context");
+    E.snap_land();
     sync();
     const int hd = E.hp.hc_dim();
     std::vector<std::pair<void*, size_t>> parts = E.fixed_state;
@@ -2279,10 +2417,18 @@ void Engine::load(const Snapshot& s) {
     for (auto& pr : parts) total += pr.second;
     if (total != s.data.size()) throw std::runtime_error("engine: snapshot size mismatch");
     size_t at = 0;
-    for (auto& [ptr, n] : parts) {
-        ck(cudaMemcpy(ptr, s.data.data() + at, n, cudaMemcpyHostToDevice), "restore");
-        at += n;
-    }
+    if (uint8_t* b = total <= ((size_t) 128 << 20) ? E.snap_bounce(total) : nullptr) {
+        std::memcpy(b, s.data.data(), total);
+        for (auto& [ptr, n] : parts) {
+            ck(cudaMemcpyAsync(ptr, b + at, n, cudaMemcpyHostToDevice, E.st), "restore");
+            at += n;
+        }
+        sync();
+    } else
+        for (auto& [ptr, n] : parts) {
+            ck(cudaMemcpy(ptr, s.data.data() + at, n, cudaMemcpyHostToDevice), "restore");
+            at += n;
+        }
     ck(cudaMemcpy(E.d_toks, s.history.data(), s.history.size() * 4, cudaMemcpyHostToDevice), "restore");
     ck(cudaMemcpy(E.d_pos, &s.pos, 4, cudaMemcpyHostToDevice), "restore");
     for (int* p : {E.d_gen, E.d_stop}) ck(cudaMemset(p, 0, 4), "restore");
