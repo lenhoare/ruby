@@ -74,7 +74,7 @@ target_compile_options(ruby_cpu PRIVATE $<$<COMPILE_LANGUAGE:C>:/arch:AVX2 /std:
 set_property(TARGET ruby_cpu PROPERTY C_STANDARD 11)
 
 # ---- weight kernels (ggml's block layouts and tables from ggml-common.h)
-add_library(ruby_kernels STATIC src/kernels/mmv.cu src/kernels/mmvq.cu src/kernels/mmvk.cu src/kernels/ops.cu src/kernels/engine_k.cu src/forward.cpp src/engine.cpp)
+add_library(ruby_kernels STATIC src/kernels/mmv.cu src/kernels/mmvq.cu src/kernels/mmvk.cu src/kernels/tgemm.cu src/kernels/mmq_port.cu "${RUBY_REF}/llama.cpp/ggml/src/ggml-cuda/quantize.cu" src/kernels/ops.cu src/kernels/engine_k.cu src/forward.cpp src/engine.cpp)
 target_include_directories(ruby_kernels PUBLIC src PRIVATE "${RUBY_REF}/llama.cpp/ggml/src" "${RUBY_REF}/llama.cpp/ggml/include")
 # llama.cpp's mmvq arithmetic: compiled with ggml-cuda's own flags so each column matches its kernel bit for bit
 set_source_files_properties(src/kernels/mmvq.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math;-extended-lambda")
@@ -177,3 +177,7 @@ target_link_libraries(ruby-cpukern PRIVATE ruby_core ruby_cpu)
 # ---- ebench: routed-expert kernel timing on synthetic arenas
 add_executable(ebench bench/ebench.cu)
 target_link_libraries(ebench PRIVATE ruby_kernels CUDA::cudart)
+
+# ---- ruby-wbench: the wide-prefill mat-vecs (bitwise vs the verify-window launches, and timing)
+add_executable(ruby-wbench tools/ruby_wbench.cpp)
+target_link_libraries(ruby-wbench PRIVATE ruby_core ruby_kernels)

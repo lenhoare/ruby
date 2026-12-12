@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include "../src/engine.hpp"
+#include "../src/kl_ref.hpp"
 #include "../src/forward.hpp"
 #include "../src/model.hpp"
 #include "../src/tokenizer.hpp"
@@ -46,6 +47,8 @@ int main(int argc, char** argv) {
     bool ref = true;
     std::string mode = "eager";
     bool spin = false, lockstep = false;
+    std::string kl_ref, kl_out;
+    int score_from = 0;
     std::string route_dump, draft_vocab_file;
     int series = 0, draft_vocab = 32768;   // --draft-vocab 0: the full head
     float temp = 0.0f, top_p = 1.0f;
@@ -66,6 +69,9 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") ctx_opt = std::atoi(next().c_str());
         else if (a == "--reserve-gib") reserve_gib = std::atof(next().c_str());   // VRAM left free (default the model's)
         else if (a == "--no-ref") ref = false;
+        else if (a == "--kl-ref") kl_ref = next();   // KL vs a float reference: prefill --score-from tokens, force the rest
+        else if (a == "--score-from") score_from = std::atoi(next().c_str());
+        else if (a == "--kl-out") kl_out = next();
         else if (a == "--spin") spin = true;
         else if (a == "--lockstep") lockstep = true;
         else if (a == "--route-dump") route_dump = next();
@@ -179,6 +185,17 @@ int main(int argc, char** argv) {
             LF = std::make_unique<ruby::Forward>(m, ruby::Numerics::Llama, ctx + 8, 6);
             E.on_logits = [&, cb = E.on_logits](int pos, const float* dev) {
                 if (pos < P && pos % W == 0) {
+                    // positions prefilled in wide chunks (no callbacks, every expert on the GPU): replayed in the
+                    // passes they replace, from the reference's position, no expert on the CPU
+                    static const std::vector<std::vector<std::vector<int>>> none(
+                        m.hp().n_layer_all, std::vector<std::vector<int>>(8));
+                    while (LF->pos() < pos) {
+                        const int q = LF->pos(), n = std::min(W, pos - q);
+                        LF->force_cpu = &none;
+                        LF->verify(toks.data() + q, n);
+                        LF->commit(n);
+                        LF->force_cpu = nullptr;
+                    }
                     const int n = std::min(W, P - pos);
                     LF->force_cpu = &E.last_cpu();
                     LF->verify(toks.data() + pos, n);
@@ -188,6 +205,33 @@ int main(int argc, char** argv) {
                 }
                 cb(pos, dev);
             };
+        }
+        if (!kl_ref.empty()) {   // the prefill path's quality: KL of the teacher-forced positions after it
+            int64_t rv = 0;
+            const std::vector<ruby::klref::Pos> refs = ruby::klref::read(kl_ref, &rv);
+            if (rv != nv || score_from < 1 || score_from >= P) { std::fprintf(stderr, "--kl-ref: vocab or --score-from\n"); return 2; }
+            const int n = std::min<int>(P, (int) refs.size());
+            const auto tk0 = clk::now();
+            E.prefill(std::vector<int32_t>(toks.begin(), toks.begin() + score_from));
+            const double tp = since(tk0);
+            ruby::klref::Summary sum;
+            std::vector<float> v(nv);
+            E.on_logits = [&](int pos, const float* dev) {
+                if (pos < score_from || pos >= n || refs[pos].argmax < 0) return;
+                cudaMemcpy(v.data(), dev, (size_t) nv * 4, cudaMemcpyDeviceToHost);
+                sum.add(ruby::klref::kl(refs[pos], v.data(), nv), ruby::klref::argmax(v.data(), nv) == refs[pos].argmax);
+            };
+            while (E.pos() < n - 1) {
+                const int q = E.pos();
+                E.extend(std::vector<int32_t>(toks.begin() + q, toks.begin() + std::min(n, q + W)));
+            }
+            std::printf("kl: prefill %d tokens %.2f s; %zu positions scored: mean %.6e p99 %.6e top1 %.4f\n", score_from, tp,
+                        sum.v.size(), sum.mean(), sum.p99(), sum.top1());
+            if (!kl_out.empty()) {
+                std::FILE* f = std::fopen(kl_out.c_str(), "w");
+                if (f) { sum.write(f, "ruby"); std::fclose(f); }
+            }
+            return 0;
         }
         auto t0 = clk::now();
         E.prefill(toks);

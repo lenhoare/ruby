@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <map>
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <type_traits>
 
 #include <stdexcept>
@@ -539,6 +540,172 @@ __global__ void __launch_bounds__(D) k_gdn_window_f(float* S, float* logk, float
 }
 
 
+
+// ---- wide prefill: R tokens in groups of G (the verify passes they replace), each group exactly a window kernel's
+// arithmetic, its commit applied before the next group as the next window kernel would; the state is left as after
+// those passes: committed up to the last group's start, the last group logged (the caller sets n_commit to its size)
+__global__ void k_conv_chunk(float* state, float* log, const int* n_commit, const float* x, const float* w, float* y,
+                             int C, int K, int R, int G, int64_t xs, int silu) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    float* st = state + (int64_t) c * (K - 1);
+    const int n = *n_commit;
+    for (int t = 0; t < n; ++t) {
+        for (int j = 0; j + 1 < K - 1; ++j) st[j] = st[j + 1];
+        st[K - 2] = log[(int64_t) t * C + c];
+    }
+    float hs[3];   // the K - 1 values before token t
+    for (int j = 0; j < K - 1; ++j) hs[j] = st[j];
+    const float* wc = w + (int64_t) c * K;
+    const int ls = (R - 1) / G * G;
+    for (int t = 0; t < R; ++t) {
+        if (t == ls) for (int j = 0; j < K - 1; ++j) st[j] = hs[j];
+        const float xt = x[(int64_t) t * xs + c];
+        float s = 0;
+        for (int j = 0; j < K - 1; ++j) s += hs[j] * wc[j];
+        s += xt * wc[K - 1];
+        y[(int64_t) t * C + c] = silu ? s * sigm(s) : s;
+        if (t >= ls) log[(int64_t) (t - ls) * C + c] = xt;
+        for (int j = 0; j + 1 < K - 1; ++j) hs[j] = hs[j + 1];
+        hs[K - 2] = xt;
+    }
+}
+
+__global__ void k_dconv_chunk(float* hist, float* log, const int* n_commit, const float* x, const float* w, float* y,
+                              int C, int K, int dil, int R, int G) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const int H = (K - 1) * dil;
+    const int n = *n_commit;
+    if (n > 0)
+        for (int r = 0; r < H; ++r)
+            hist[(int64_t) r * C + c] = r + n < H ? hist[(int64_t) (r + n) * C + c] : log[(int64_t) (r + n - H) * C + c];
+    auto seq = [&](int i) { return i < H ? hist[(int64_t) i * C + c] : x[(int64_t) (i - H) * C + c]; };
+    for (int t = 0; t < R; ++t) {
+        float s = 0;
+        for (int kk = 0; kk < K - 1; ++kk) s += w[(int64_t) c * K + kk] * seq(H - (K - 1 - kk) * dil + t);
+        s += w[(int64_t) c * K + K - 1] * x[(int64_t) t * C + c];
+        y[(int64_t) t * C + c] = s;
+    }
+    const int ls = (R - 1) / G * G;
+    if (ls > 0)
+        for (int r = 0; r < H; ++r) hist[(int64_t) r * C + c] = seq(ls + r);   // ascending: reads index >= r
+    for (int t = ls; t < R; ++t) log[(int64_t) (t - ls) * C + c] = x[(int64_t) t * C + c];
+}
+
+// k_gdn_window_f over R tokens in groups of G <= 8: the committed state in shared memory (Mc[i][j], thread j's row j),
+// each group run on a working copy in registers exactly as one window kernel, then committed with the log arithmetic
+template <int D>
+__global__ void __launch_bounds__(D) k_gdn_chunk(float* S, float* logk, float* logd, float* logg, const int* n_commit,
+                                                 const float* cs, int64_t cd, int kd, const float* ba,
+                                                 const float* dt_bias, const float* a, float* out, int H, int Hk, int R,
+                                                 int G, float eps, float qsc) {
+    const int h = blockIdx.x, j = threadIdx.x, hk = h % Hk;
+    extern __shared__ float Mc[];   // [D][D]: Mc[i * D + j]
+    __shared__ float sk[8][D], sq[8][D], sdec[8];
+    float* M = S + (int64_t) h * D * D + (int64_t) j * D;
+    const int n = n_commit ? *n_commit : 0;
+    float dl[8];
+    for (int t = 0; t < n; ++t) {
+        sk[t][j] = logk[((int64_t) t * H + h) * D + j];
+        if (j == 0) sdec[t] = logg[(int64_t) t * H + h];
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) dl[t] = t < n ? logd[((int64_t) t * H + h) * D + j] : 0.0f;
+    __syncthreads();
+    float Ml[D];
+#pragma unroll
+    for (int i4 = 0; i4 < D / 4; ++i4) {
+        const float4 m4 = ((const float4*) M)[i4];
+        Ml[4 * i4] = m4.x; Ml[4 * i4 + 1] = m4.y; Ml[4 * i4 + 2] = m4.z; Ml[4 * i4 + 3] = m4.w;
+    }
+    if (n > 0) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < n) {
+                const float dec = sdec[t], delta = dl[t];
+#pragma unroll
+                for (int i = 0; i < D; ++i) Ml[i] = Ml[i] * dec + sk[t][i] * delta;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < D; ++i) Mc[i * D + j] = Ml[i];
+    const float osc = rsqrtf((float) D);
+    int gn = 0;   // the previous group's size (its log: sk, sdec, dl)
+    for (int g0 = 0; g0 < R; g0 += G) {
+        const int W = min(G, R - g0);
+        if (g0 > 0) {   // commit the previous group (as the next window kernel's log apply), restart from it
+#pragma unroll
+            for (int i = 0; i < D; ++i) Ml[i] = Mc[i * D + j];
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < gn) {
+                    const float dec = sdec[t], delta = dl[t];
+#pragma unroll
+                    for (int i = 0; i < D; ++i) Ml[i] = Ml[i] * dec + sk[t][i] * delta;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < D; ++i) Mc[i * D + j] = Ml[i];
+        }
+        float gv[8], vv[8], bv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            float gt = 0.0f, bt = 0.0f;
+            if (t < W) {
+                const float* bar = ba + (int64_t) (g0 + t) * 2 * H;
+                bt = sigm(bar[h]);
+                const float u = bar[H + h] + dt_bias[h];
+                const float sp = u > 20.0f ? u : logf(1.0f + expf(u));
+                gt = sp * a[h] * 1.0f;
+            }
+            gv[t] = gt;
+            vv[t] = t < W ? cs[(int64_t) (g0 + t) * cd + 2 * kd + h * D + j] : 0.0f;
+            bv[t] = bt;
+        }
+        __syncthreads();   // every thread has used the old log
+        for (int t = 0; t < W; ++t) {
+            const float qx = cs[(int64_t) (g0 + t) * cd + hk * D + j], kx = cs[(int64_t) (g0 + t) * cd + kd + hk * D + j];
+            const float ssq = block_sum_dyn(qx * qx), ssk = block_sum_dyn(kx * kx);
+            sq[t][j] = qx * rsqrtf(ssq / D + eps) * 1.0f * qsc;
+            sk[t][j] = kx * rsqrtf(ssk / D + eps) * 1.0f * qsc;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t >= W) break;
+            const float dec = expf(gv[t]);
+            float sum = 0;
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                Ml[i] *= dec;
+                sum += Ml[i] * sk[t][i];
+            }
+            const float delta = (vv[t] - sum) * bv[t];
+            float o = 0;
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                Ml[i] += sk[t][i] * delta;
+                o += Ml[i] * sq[t][i];
+            }
+            out[((int64_t) (g0 + t) * H + h) * D + j] = o * osc;
+            dl[t] = delta;
+            if (j == 0) sdec[t] = dec;
+        }
+        gn = W;
+        __syncthreads();   // sdec visible
+    }
+    // committed: up to the last group's start; the last group logged
+#pragma unroll
+    for (int i4 = 0; i4 < D / 4; ++i4)
+        ((float4*) M)[i4] = make_float4(Mc[(4 * i4) * D + j], Mc[(4 * i4 + 1) * D + j], Mc[(4 * i4 + 2) * D + j], Mc[(4 * i4 + 3) * D + j]);
+    for (int t = 0; t < gn; ++t) {
+        logk[((int64_t) t * H + h) * D + j] = sk[t][j];
+        logd[((int64_t) t * H + h) * D + j] = dl[t];
+        if (j == 0) logg[(int64_t) t * H + h] = sdec[t];
+    }
+}
 
 __global__ void k_rope_neox(float* x, int D, int n_rot, int pos, float base, const int* pdev) {
     if (pdev) pos = *pdev;
@@ -1467,6 +1634,146 @@ void kv_store_rows_h(const float* x, uint16_t* cache, const int* pos, int64_t ro
     k_kv_store_h<<<dim3(blocks(row), R), 256, 0, s>>>(x, (__half*) cache, pos, row);
     check("kv_store_rows_h");
 }
+// ---- wide prefill attention on tensor cores (not bit-identical to the rows above: prefill only, KL-checked).
+// Block per (row, kv head): its G = 8 query heads against the row's cells (causal; QSA: the listed pools' cells the
+// row's selection keeps, and the recent tail) in tiles of 32; Q K^T and P V with fp16 operands (m8n32k16), fp32
+// accumulation, online softmax in fp32.
+namespace {
+constexpr int kPD = 256, kPL = kPD + 8, kPT = 32;
+struct PrefillSmem {
+    __half q[8][kPL];
+    __half k[kPT][kPL];
+    __half v[kPT][kPL];
+    float sp[4][8][kPT];
+    __half p[8][kPT + 8];
+    float o[8][kPD];
+    float pv[8][kPD];
+    float m[8], l[8], alpha[8];
+    int cell[kPT];
+};
+__global__ void __launch_bounds__(128) k_attn_prefill(const float* __restrict__ q, const __half* __restrict__ K,
+                                                      const __half* __restrict__ V, float* __restrict__ out,
+                                                      const int* __restrict__ pos, int H, int Hkv, float scale, QsaSel qs) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char smraw[];
+    PrefillSmem& S = *(PrefillSmem*) smraw;
+    const int r = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int D = kPD, G = 8;
+    const int64_t qstr = (int64_t) H * D;
+    const int T = pos[r] + 1;
+    const bool gath = qs.list && T / qs.kpool > qs.top;
+    const int n = gath ? qs.ucnt[r] * qs.kpool : T;
+    const int kp = qs.kpool > 0 ? qs.kpool : 1, tail0 = T / kp * kp;
+    const uint8_t* sl = qs.sel ? qs.sel + (int64_t) r * qs.stride : nullptr;
+    for (int i = tid; i < G * D; i += 128) {
+        const int h = i / D, d = i % D;
+        S.q[h][d] = __float2half_rn(q[(int64_t) r * qstr + (int64_t) (kh * G + h) * D + d]);
+        S.o[h][d] = 0.0f;
+    }
+    if (tid < 8) { S.m[tid] = -1e30f; S.l[tid] = 0.0f; }
+    for (int t0 = 0; t0 < n; t0 += kPT) {
+        __syncthreads();
+        if (tid < kPT) {
+            const int j = t0 + tid;
+            int c = -1;
+            if (j < n) {
+                c = gath ? qs.list[(int64_t) r * qs.lcap + j / kp] * kp + j % kp : j;
+                const bool keep = c < T && (!gath || c >= tail0 || sl[c / kp]);
+                if (!keep) c = -1;
+            }
+            S.cell[tid] = c;
+        }
+        __syncthreads();
+        for (int i = tid; i < kPT * (D / 8); i += 128) {   // K and V rows: 16 B a thread
+            const int t = i / (D / 8), d8 = (i % (D / 8)) * 8, c = S.cell[t];
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
+            if (c >= 0) {
+                kv = *(const uint4*) (K + ((int64_t) c * Hkv + kh) * D + d8);
+                vv = *(const uint4*) (V + ((int64_t) c * Hkv + kh) * D + d8);
+            }
+            *(uint4*) &S.k[t][d8] = kv;
+            *(uint4*) &S.v[t][d8] = vv;
+        }
+        __syncthreads();
+        {   // scores: warp w over dims [64 w, 64 w + 64)
+            wmma::fragment<wmma::accumulator, 8, 32, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, &S.q[0][warp * 64 + kk], kPL);
+                wmma::load_matrix_sync(fb, &S.k[0][warp * 64 + kk], kPL);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+            wmma::store_matrix_sync(&S.sp[warp][0][0], acc, kPT, wmma::mem_row_major);
+        }
+        __syncthreads();
+        // online softmax: warp w the heads 2 w, 2 w + 1; lane = key
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = warp * 2 + hh;
+            const bool ok = S.cell[lane] >= 0;
+            const float sc = ok ? (S.sp[0][h][lane] + S.sp[1][h][lane] + S.sp[2][h][lane] + S.sp[3][h][lane]) * scale : -INFINITY;
+            float mx = sc;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float mo = S.m[h], mn = fmaxf(mo, mx);
+            const float pe = ok ? __expf(sc - mn) : 0.0f;
+            float sum = pe;
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            S.p[h][lane] = __float2half_rn(pe);
+            __syncwarp();
+            if (lane == 0) {
+                const float a = __expf(mo - mn);
+                S.alpha[h] = a;
+                S.l[h] = S.l[h] * a + sum;
+                S.m[h] = mn;
+            }
+        }
+        __syncthreads();
+        {   // P V: warp w over dims [64 w, 64 w + 64), two n tiles of 32
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                wmma::fragment<wmma::accumulator, 8, 32, 16, float> acc;
+                wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+                for (int kk = 0; kk < kPT; kk += 16) {
+                    wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> fa;
+                    wmma::fragment<wmma::matrix_b, 8, 32, 16, __half, wmma::row_major> fb;
+                    wmma::load_matrix_sync(fa, &S.p[0][kk], kPT + 8);
+                    wmma::load_matrix_sync(fb, &S.v[kk][warp * 64 + nt * 32], kPL);
+                    wmma::mma_sync(acc, fa, fb, acc);
+                }
+                wmma::store_matrix_sync(&S.pv[0][warp * 64 + nt * 32], acc, kPD, wmma::mem_row_major);
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < G * D; i += 128) {
+            const int h = i / D, d = i % D;
+            S.o[h][d] = S.o[h][d] * S.alpha[h] + S.pv[h][d];
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < G * D; i += 128) {
+        const int h = i / D, d = i % D;
+        out[(int64_t) r * qstr + (int64_t) (kh * G + h) * D + d] = S.l[h] > 0 ? S.o[h][d] / S.l[h] : 0.0f;
+    }
+}
+}  // namespace
+
+void attention_prefill_h(const float* q, const uint16_t* K, const uint16_t* V, float* out, const int* pos, int H, int Hkv,
+                         int D, float scale, int R, cudaStream_t s, const QsaSel& qsel) {
+    if (D != kPD || H != 8 * Hkv) throw std::runtime_error("attention_prefill_h: needs head size 256 and 8 query heads per kv head");
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(k_attn_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PrefillSmem));
+        attr = true;
+    }
+    k_attn_prefill<<<dim3((unsigned) R, (unsigned) Hkv), 128, sizeof(PrefillSmem), s>>>(
+        q, (const __half*) K, (const __half*) V, out, pos, H, Hkv, scale, qsel);
+    check("attention_prefill_h");
+}
+
 void attention_rows_h(const float* q, const uint16_t* K, const uint16_t* V, float* out, const int* pos, int T_max, int H,
                       int Hkv, int D, float scale, int R, cudaStream_t s, int flags, const QsaSel& qsel) {
     attn_launch(q, (const __half*) K, (const __half*) V, out, 0, pos, T_max, H, Hkv, D, scale, flags, nullptr, R, s,
@@ -1537,6 +1844,65 @@ __global__ void __launch_bounds__(128) k_qsa_score(const float* q, const float* 
     }
     score[(int64_t) r * stride + j] = s + 0.0f;   // (-0 -> +0: the keys below order by their bits)
 }
+// wide prefill: the scores on tensor cores (fp16 operands, fp32 sums; not bit-identical to k_qsa_score). Block per
+// (64 pools, 16 rows): the rows' Hi = 4 heads (64 queries) against the pool keys, D = 128
+namespace {
+constexpr int kQP = 64, kQR = 16, kQD = 128, kQL = kQD + 8;
+struct QsaTcSmem {
+    __half q[kQR * 4][kQL];
+    __half k[kQP][kQL];
+    float s[kQR * 4][kQP + 4];
+};
+__global__ void __launch_bounds__(128) k_qsa_score_tc(const float* q, const float* pool, const int* pos, int R, int kp,
+                                                      int top, float w, float* score, int stride) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char qsm_raw[];
+    QsaTcSmem& S = *(QsaTcSmem*) qsm_raw;
+    const int j0 = blockIdx.x * kQP, r0 = blockIdx.y * kQR, tid = threadIdx.x, warp = tid / 32;
+    int nvmax = 0;
+    for (int r = r0; r < min(R, r0 + kQR); ++r) {
+        const int nv = (pos[r] + 1) / kp;
+        if (nv > top) nvmax = max(nvmax, nv);
+    }
+    if (j0 >= nvmax) return;
+    for (int i = tid; i < kQR * 4 * kQD; i += 128) {
+        const int qi = i / kQD, d = i % kQD, r = r0 + qi / 4;
+        S.q[qi][d] = __float2half_rn(r < R ? q[((int64_t) r * 4 + qi % 4) * kQD + d] : 0.0f);
+    }
+    for (int i = tid; i < kQP * kQD; i += 128) {
+        const int j = i / kQD, d = i % kQD;
+        S.k[j][d] = __float2half_rn(j0 + j < nvmax ? pool[(int64_t) (j0 + j) * kQD + d] : 0.0f);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) wmma::fill_fragment(acc[n], 0.0f);
+#pragma unroll
+    for (int kk = 0; kk < kQD; kk += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::load_matrix_sync(fa, &S.q[warp * 16][kk], kQL);
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &S.k[n * 16][kk], kQL);
+            wmma::mma_sync(acc[n], fa, fb, acc[n]);
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < 4; ++n) wmma::store_matrix_sync(&S.s[warp * 16][n * 16], acc[n], kQP + 4, wmma::mem_row_major);
+    __syncthreads();
+    for (int i = tid; i < kQR * kQP; i += 128) {
+        const int rr = i / kQP, j = i % kQP, r = r0 + rr;
+        if (r >= R) continue;
+        const int nv = (pos[r] + 1) / kp;
+        if (nv <= top || j0 + j >= nv) continue;
+        float v = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) v += fmaxf(S.s[rr * 4 + h][j], 0.0f) * w;
+        score[(int64_t) r * stride + j0 + j] = v + 0.0f;
+    }
+}
+}  // namespace
 // the top `top` of a row's nv scores (>= 0): radix select of the threshold on the float bits, then every pool above
 // it and, among those equal to it, the lowest indices
 __global__ void __launch_bounds__(1024) k_qsa_select(const float* score, const int* pos, int kp, int top, int stride,
@@ -1624,13 +1990,19 @@ __global__ void __launch_bounds__(1024) k_qsa_list(const uint8_t* sel, const int
 }  // namespace
 void qsa_select_rows(const float* kraw, float* q, float* kraw_cache, float* pool_cache, const float* k_norm_w,
                      const float* q_norm_w, const int* pos, int R, int Hi, int D, int n_rot, float base, float eps,
-                     float* tmp, int* ipos, float* score, const QsaSel& qs, cudaStream_t s) {
+                     float* tmp, int* ipos, float* score, const QsaSel& qs, cudaStream_t s, bool tc) {
     const int kp = qs.kpool;
     if (D > 1024 || D % 32) throw std::runtime_error("qsa_select_rows: indexer dim must be a multiple of 32, <= 1024");
     k_qsa_prep<<<1 + R * Hi, D, 0, s>>>(kraw, q, kraw_cache, pool_cache, k_norm_w, q_norm_w, pos, R, Hi, kp, n_rot, base,
                                         eps);
     (void) tmp;
     (void) ipos;
+    if (tc && Hi == 4 && D == kQD) {
+        static bool attr = false;
+        if (!attr) { cudaFuncSetAttribute(k_qsa_score_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(QsaTcSmem)); attr = true; }
+        k_qsa_score_tc<<<dim3((unsigned) ((qs.stride + kQP - 1) / kQP), (unsigned) ((R + kQR - 1) / kQR)), 128,
+                         sizeof(QsaTcSmem), s>>>(q, pool_cache, pos, R, kp, qs.top, 1.0f / sqrtf((float) D), score, qs.stride);
+    } else
     k_qsa_score<<<dim3((unsigned) ((qs.stride + 127) / 128), R), 128, (size_t) Hi * D * 4, s>>>(
         q, pool_cache, pos, Hi, D, kp, qs.top, 1.0f / sqrtf((float) D), score, qs.stride);
     k_qsa_select<<<R, 1024, 0, s>>>(score, pos, kp, qs.top, qs.stride, (uint8_t*) qs.sel);
@@ -1652,5 +2024,404 @@ void gdn_gate_rows(const float* ba, const float* dt_bias, const float* a, float*
     check("gdn_gate_rows");
 }
 // ---- end engine row-batched launchers
+
+
+void conv_chunk_silu(float* state, float* log, const int* n_commit, const float* x, int64_t xs, const float* w,
+                     float* y, int C, int K, int R, int G, cudaStream_t s) {
+    if (K - 1 > 3) throw std::runtime_error("conv_chunk: K <= 4");
+    k_conv_chunk<<<blocks(C), 256, 0, s>>>(state, log, n_commit, x, w, y, C, K, R, G, xs, 1);
+    check("conv_chunk_silu");
+}
+void dconv_chunk(float* hist, float* log, const int* n_commit, const float* x, const float* w, float* y, int C, int K,
+                 int dil, int R, int G, cudaStream_t s) {
+    k_dconv_chunk<<<blocks(C), 256, 0, s>>>(hist, log, n_commit, x, w, y, C, K, dil, R, G);
+    check("dconv_chunk");
+}
+// ---- wide prefill GDN, chunkwise (not bit-identical to k_gdn_chunk: prefill only, KL-checked). The gated delta rule
+// M_t = dec_t M_{t-1} + delta_t k_t^T, delta_t = beta_t (v_t - dec_t M_{t-1} k_t), in chunks of up to 64 tokens:
+// with Gc the in-chunk cumulative log decay, delta = U - W S0^T where T = (I + A)^-1, A[t][s] = beta_t (k_t.k_s)
+// e^(Gc_t - Gc_s) (s < t), W = T (beta e^Gc k), U = T (beta v); o_t = e^Gc_t S0 q_t + sum_{s<=t} (q_t.k_s) e^(Gc_t - Gc_s)
+// delta_s; S_end = e^Gc_n S0 + sum_t delta_t (e^(Gc_n - Gc_t) k_t)^T. Chunks end at the last W group's start; that
+// group (the last chunk) is logged, not folded in: the state left as k_gdn_chunk leaves it.
+namespace {
+constexpr int kGC = 32, kGD = 128;
+__device__ __forceinline__ void gdn_chunk_of(int c, int R, int ls, int& t0, int& n) {
+    const int nf = (ls + kGC - 1) / kGC;
+    if (c < nf) { t0 = c * kGC; n = min(kGC, ls - t0); }
+    else { t0 = ls; n = R - ls; }
+}
+// per (token, head): normalized q and k (key heads), beta and the log decay g (value heads)
+__global__ void __launch_bounds__(kGD) k_gdnc_prep(const float* cs, int64_t cd, int kd, const float* ba, const float* dt_bias,
+                                                   const float* a, int H, int Hk, float eps, float qsc, float* qn, float* kn,
+                                                   float* bg) {
+    const int t = blockIdx.x, hk = blockIdx.y, j = threadIdx.x, D = kGD;
+    const float qx = cs[(int64_t) t * cd + hk * D + j], kx = cs[(int64_t) t * cd + kd + hk * D + j];
+    const float ssq = block_sum_dyn(qx * qx), ssk = block_sum_dyn(kx * kx);
+    qn[((int64_t) t * Hk + hk) * D + j] = qx * rsqrtf(ssq / D + eps) * qsc;
+    kn[((int64_t) t * Hk + hk) * D + j] = kx * rsqrtf(ssk / D + eps) * qsc;
+    if (j < H / Hk) {   // value head h = hk + j Hk (h % Hk == hk)
+        const int h = hk + j * Hk;
+        const float* bar = ba + (int64_t) t * 2 * H;
+        const float u = bar[H + h] + dt_bias[h];
+        const float sp = u > 20.0f ? u : logf(1.0f + expf(u));
+        bg[((int64_t) t * H + h) * 2] = sigm(bar[h]);
+        bg[((int64_t) t * H + h) * 2 + 1] = sp * a[h];
+    }
+}
+// the previous pass's logged tokens folded into the state (k_gdn_chunk's start)
+__global__ void __launch_bounds__(kGD) k_gdnc_commit(float* S, const float* logk, const float* logd, const float* logg,
+                                                     const int* n_commit, int H) {
+    const int h = blockIdx.x, j = blockIdx.y, i = threadIdx.x, D = kGD;
+    const int n = n_commit ? *n_commit : 0;
+    if (n == 0) return;
+    float* M = S + ((int64_t) h * D + j) * D + i;
+    float m = *M;
+    for (int t = 0; t < n; ++t)
+        m = m * logg[(int64_t) t * H + h] + logk[((int64_t) t * H + h) * D + i] * logd[((int64_t) t * H + h) * D + j];
+    *M = m;
+}
+// per (chunk, value head): T, W, U and the masked decayed Q K^T
+__global__ void __launch_bounds__(256) k_gdnc_intra(const float* cs, int64_t cd, int kd, const float* qn, const float* kn,
+                                                    const float* bg, int H, int Hk, int R, int ls, float* Wd, float* Ud,
+                                                    float* QK, float* Gc) {
+    extern __shared__ float sm[];
+    float* Ks = sm;                    // [64][129]
+    float* Am = Ks + kGC * (kGD + 1);  // [64][65]: A, then T
+    float* Tm = Am + kGC * (kGC + 1);  // [64][65]
+    __shared__ float gc[kGC], bt[kGC], bte[kGC], eg[kGC];
+    const int c = blockIdx.x, h = blockIdx.y, hk = h % Hk, tid = threadIdx.x, D = kGD;
+    int t0, n;
+    gdn_chunk_of(c, R, ls, t0, n);
+    if (n <= 0) return;
+    for (int i = tid; i < kGC * D; i += 256) {
+        const int t = i / D, d = i % D;
+        Ks[t * (D + 1) + d] = t < n ? kn[((int64_t) (t0 + t) * Hk + hk) * D + d] : 0.0f;
+    }
+    if (tid == 0) {
+        float g = 0;
+        for (int t = 0; t < kGC; ++t) {
+            if (t < n) g += bg[((int64_t) (t0 + t) * H + h) * 2 + 1];
+            gc[t] = g;
+            bt[t] = t < n ? bg[((int64_t) (t0 + t) * H + h) * 2] : 0.0f;
+            eg[t] = __expf(g);
+            bte[t] = bt[t] * eg[t];
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < kGC * kGC; i += 256) {   // A (strictly lower)
+        const int t = i / kGC, u = i % kGC;
+        float v = 0;
+        if (u < t && t < n) {
+            for (int d = 0; d < D; ++d) v += Ks[t * (D + 1) + d] * Ks[u * (D + 1) + d];
+            v *= bt[t] * __expf(gc[t] - gc[u]);   // (a difference: e^gc may underflow)
+        }
+        Am[t * (kGC + 1) + u] = v;
+        Tm[t * (kGC + 1) + u] = t == u ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+    // T = (I + A)^-1 by rows: T[t][u] = -sum_{u <= m < t} A[t][m] T[m][u]
+    for (int t = 1; t < n; ++t) {
+        if (tid < t) {
+            float v = 0;
+            for (int m = tid; m < t; ++m) v += Am[t * (kGC + 1) + m] * Tm[m * (kGC + 1) + tid];
+            Tm[t * (kGC + 1) + tid] = -v;
+        }
+        __syncthreads();
+    }
+    // W = T (beta e^gc k), stored per token
+    for (int i = tid; i < n * D; i += 256) {
+        const int t = i / D, d = i % D;
+        float v = 0;
+        for (int u = 0; u <= t; ++u) v += Tm[t * (kGC + 1) + u] * bte[u] * Ks[u * (D + 1) + d];
+        Wd[((int64_t) (t0 + t) * H + h) * D + d] = v;
+    }
+    __syncthreads();
+    // V into Ks's place, U = T (beta v)
+    for (int i = tid; i < kGC * D; i += 256) {
+        const int t = i / D, d = i % D;
+        Ks[t * (D + 1) + d] = t < n ? cs[(int64_t) (t0 + t) * cd + 2 * kd + h * D + d] : 0.0f;
+    }
+    __syncthreads();
+    for (int i = tid; i < n * D; i += 256) {
+        const int t = i / D, d = i % D;
+        float v = 0;
+        for (int u = 0; u <= t; ++u) v += Tm[t * (kGC + 1) + u] * bt[u] * Ks[u * (D + 1) + d];
+        Ud[((int64_t) (t0 + t) * H + h) * D + d] = v;
+    }
+    // Q K^T masked and decayed (k from global: L1/L2)
+    for (int i = tid; i < n * kGC; i += 256) {
+        const int t = i / kGC, u = i % kGC;
+        float v = 0;
+        if (u <= t) {
+            const float* q = qn + ((int64_t) (t0 + t) * Hk + hk) * D;
+            const float* k = kn + ((int64_t) (t0 + u) * Hk + hk) * D;
+            for (int d = 0; d < D; ++d) v += q[d] * k[d];
+            v *= __expf(gc[t] - gc[u]);
+        }
+        QK[((int64_t) (t0 + t) * H + h) * kGC + u] = v;
+    }
+    for (int t = tid; t < n; t += 256) Gc[(int64_t) (t0 + t) * H + h] = gc[t];
+}
+// per (value head, 32 state rows): the chunks in order
+constexpr int kGJ = 16;
+__global__ void __launch_bounds__(256) k_gdnc_inter(float* S, const float* qn, const float* kn, const float* bg,
+                                                    const float* Wd, const float* Ud, const float* QK, const float* Gc,
+                                                    float* logk, float* logd, float* logg, float* out, int H, int Hk,
+                                                    int R, int ls, float osc) {
+    __shared__ float Ss[kGJ][kGD + 1];
+    __shared__ float Up[kGC][kGJ + 1], Oi[kGC][kGJ + 1], ef[kGC];
+    const int h = blockIdx.x, j0 = blockIdx.y * kGJ, hk = h % Hk, tid = threadIdx.x, D = kGD;
+    for (int i = tid; i < kGJ * D; i += 256) Ss[i / D][i % D] = S[((int64_t) h * D + j0 + i / D) * D + i % D];
+    const int nf = (ls + kGC - 1) / kGC, nch = nf + (R > ls ? 1 : 0);
+    for (int c = 0; c < nch; ++c) {
+        int t0, n;
+        gdn_chunk_of(c, R, ls, t0, n);
+        const bool last = c == nf;   // the logged group
+        __syncthreads();
+        for (int i = tid; i < n * kGJ; i += 256) {   // U' = U - W S^T, the inter-chunk output part
+            const int t = i / kGJ, jj = i % kGJ;
+            const float* w = Wd + ((int64_t) (t0 + t) * H + h) * D;
+            const float* q = qn + ((int64_t) (t0 + t) * Hk + hk) * D;
+            float a = 0, b = 0;
+            for (int d = 0; d < D; ++d) { a += w[d] * Ss[jj][d]; b += q[d] * Ss[jj][d]; }
+            Up[t][jj] = Ud[((int64_t) (t0 + t) * H + h) * D + j0 + jj] - a;
+            Oi[t][jj] = b * __expf(Gc[(int64_t) (t0 + t) * H + h]);
+        }
+        __syncthreads();
+        for (int i = tid; i < n * kGJ; i += 256) {
+            const int t = i / kGJ, jj = i % kGJ;
+            const float* qk = QK + ((int64_t) (t0 + t) * H + h) * kGC;
+            float o = Oi[t][jj];
+            for (int u = 0; u <= t; ++u) o += qk[u] * Up[u][jj];
+            out[((int64_t) (t0 + t) * H + h) * D + j0 + jj] = o * osc;
+        }
+        if (last) {   // logged: k, delta, dec (k_gdn_chunk's log of its last group)
+            for (int i = tid; i < n * kGJ; i += 256) {
+                const int t = i / kGJ, jj = i % kGJ;
+                logd[((int64_t) t * H + h) * D + j0 + jj] = Up[t][jj];
+            }
+            if (blockIdx.y == 0)
+                for (int i = tid; i < n * D; i += 256) {
+                    const int t = i / D, d = i % D;
+                    logk[((int64_t) t * H + h) * D + d] = kn[((int64_t) (t0 + t) * Hk + hk) * D + d];
+                    if (d == 0) logg[(int64_t) t * H + h] = __expf(bg[((int64_t) (t0 + t) * H + h) * 2 + 1]);
+                }
+            break;
+        }
+        const float gn = Gc[(int64_t) (t0 + n - 1) * H + h];
+        if (tid < n) ef[tid] = __expf(gn - Gc[(int64_t) (t0 + tid) * H + h]);
+        __syncthreads();
+        for (int i = tid; i < kGJ * D; i += 256) {   // S = e^gn S + sum_t delta_t (e^(gn - gc_t) k_t)
+            const int jj = i / D, d = i % D;
+            float v = Ss[jj][d] * __expf(gn);
+            for (int t = 0; t < n; ++t)
+                v += Up[t][jj] * ef[t] * kn[((int64_t) (t0 + t) * Hk + hk) * D + d];
+            Ss[jj][d] = v;   // (each thread its own elements)
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < kGJ * D; i += 256) S[((int64_t) h * D + j0 + i / D) * D + i % D] = Ss[i / D][i % D];
+}
+// the same on tensor cores (TF32 operands, fp32 accumulation): the chunk's W, Q, K rows staged in shared memory;
+// W S^T and Q S^T, then S = e^gn S + U'^T (e^(gn - gc) K) as WMMA m16n16k8 tiles. Block per (value head, 16 state rows)
+constexpr int kTL = kGD + 4, kTU = kGJ + 4;
+// split TF32 (a = hi + lo per operand; hi hi + hi lo + lo hi): close to fp32 products on the tensor cores
+// (RUBY_GDN_TC=2: plain TF32)
+__device__ int g_gdn_tf32_plain = 0;
+template <typename FA, typename FB, typename FC>
+__device__ __forceinline__ void mma_3xtf32(FC& acc, FA& fa, FB& fb) {
+    using namespace nvcuda;
+    if (g_gdn_tf32_plain) {
+#pragma unroll
+        for (int e = 0; e < fa.num_elements; ++e) fa.x[e] = wmma::__float_to_tf32(fa.x[e]);
+#pragma unroll
+        for (int e = 0; e < fb.num_elements; ++e) fb.x[e] = wmma::__float_to_tf32(fb.x[e]);
+        wmma::mma_sync(acc, fa, fb, acc);
+        return;
+    }
+    FA la;
+    FB lb;
+#pragma unroll
+    for (int e = 0; e < fa.num_elements; ++e) {
+        const float v = fa.x[e], hi = wmma::__float_to_tf32(v);
+        fa.x[e] = hi;
+        la.x[e] = wmma::__float_to_tf32(v - hi);
+    }
+#pragma unroll
+    for (int e = 0; e < fb.num_elements; ++e) {
+        const float v = fb.x[e], hi = wmma::__float_to_tf32(v);
+        fb.x[e] = hi;
+        lb.x[e] = wmma::__float_to_tf32(v - hi);
+    }
+    wmma::mma_sync(acc, la, fb, acc);
+    wmma::mma_sync(acc, fa, lb, acc);
+    wmma::mma_sync(acc, fa, fb, acc);
+}
+struct GdncTcSmem {
+    float S[kGJ][kTL];      // the state slice (rows j0.., all 128 columns)
+    float Wt[kGC][kTL];     // W rows, then e^(gn - gc_t) k_t (the update's B)
+    float Qt[kGC][kTL];
+    float Am[kGC][kTU], Bm[kGC][kTU];   // W S^T, Q S^T
+    float Up[kGC][kTU];     // U' = U - W S^T
+    float gc[kGC], ef[kGC];
+};
+__global__ void __launch_bounds__(256) k_gdnc_inter_tc(float* S, const float* qn, const float* kn, const float* bg,
+                                                       const float* Wd, const float* Ud, const float* QK, const float* Gc,
+                                                       float* logk, float* logd, float* logg, float* out, int H, int Hk,
+                                                       int R, int ls, float osc) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char gsm_raw[];
+    GdncTcSmem& M = *(GdncTcSmem*) gsm_raw;
+    const int h = blockIdx.x, j0 = blockIdx.y * kGJ, hk = h % Hk, tid = threadIdx.x, warp = tid / 32, D = kGD;
+    for (int i = tid; i < kGJ * D; i += 256) M.S[i / D][i % D] = S[((int64_t) h * D + j0 + i / D) * D + i % D];
+    const int nf = (ls + kGC - 1) / kGC, nch = nf + (R > ls ? 1 : 0);
+    for (int c = 0; c < nch; ++c) {
+        int t0, n;
+        gdn_chunk_of(c, R, ls, t0, n);
+        const bool last = c == nf;
+        __syncthreads();
+        for (int i = tid; i < kGC * D / 4; i += 256) {   // W and Q rows (zero past n), float4
+            const int t = i / (D / 4), d4 = (i % (D / 4)) * 4;
+            float4 w = make_float4(0, 0, 0, 0), q = w;
+            if (t < n) {
+                w = *(const float4*) (Wd + ((int64_t) (t0 + t) * H + h) * D + d4);
+                q = *(const float4*) (qn + ((int64_t) (t0 + t) * Hk + hk) * D + d4);
+            }
+            *(float4*) &M.Wt[t][d4] = w;
+            *(float4*) &M.Qt[t][d4] = q;
+        }
+        if (tid < kGC) M.gc[tid] = tid < n ? Gc[(int64_t) (t0 + tid) * H + h] : 0.0f;
+        __syncthreads();
+        if (warp < 4) {   // warps 0-1: W S^T row tiles, 2-3: Q S^T
+            const float* a = warp < 2 ? &M.Wt[(warp & 1) * 16][0] : &M.Qt[(warp & 1) * 16][0];
+            wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll 4
+            for (int kk = 0; kk < kGD; kk += 8) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, a + kk, kTL);
+                wmma::load_matrix_sync(fb, &M.S[0][kk], kTL);   // S^T[k][n] = S[n][k]
+                mma_3xtf32(acc, fa, fb);
+            }
+            float* dstm = warp < 2 ? &M.Am[(warp & 1) * 16][0] : &M.Bm[(warp & 1) * 16][0];
+            wmma::store_matrix_sync(dstm, acc, kTU, wmma::mem_row_major);
+        }
+        __syncthreads();
+        for (int i = tid; i < kGC * kGJ; i += 256) {
+            const int t = i / kGJ, jj = i % kGJ;
+            M.Up[t][jj] = t < n ? Ud[((int64_t) (t0 + t) * H + h) * D + j0 + jj] - M.Am[t][jj] : 0.0f;
+            M.Bm[t][jj] *= __expf(M.gc[t]);
+        }
+        __syncthreads();
+        for (int i = tid; i < n * kGJ; i += 256) {
+            const int t = i / kGJ, jj = i % kGJ;
+            const float* qk = QK + ((int64_t) (t0 + t) * H + h) * kGC;
+            float o = M.Bm[t][jj];
+            for (int u = 0; u <= t; ++u) o += qk[u] * M.Up[u][jj];
+            out[((int64_t) (t0 + t) * H + h) * D + j0 + jj] = o * osc;
+        }
+        if (last) {
+            for (int i = tid; i < n * kGJ; i += 256) {
+                const int t = i / kGJ, jj = i % kGJ;
+                logd[((int64_t) t * H + h) * D + j0 + jj] = M.Up[t][jj];
+            }
+            if (blockIdx.y == 0)
+                for (int i = tid; i < n * D; i += 256) {
+                    const int t = i / D, d = i % D;
+                    logk[((int64_t) t * H + h) * D + d] = kn[((int64_t) (t0 + t) * Hk + hk) * D + d];
+                    if (d == 0) logg[(int64_t) t * H + h] = __expf(bg[((int64_t) (t0 + t) * H + h) * 2 + 1]);
+                }
+            break;
+        }
+        const float gn = M.gc[n - 1];
+        if (tid < kGC) M.ef[tid] = tid < n ? __expf(gn - M.gc[tid]) : 0.0f;
+        __syncthreads();
+        for (int i = tid; i < kGC * D / 4; i += 256) {   // e^(gn - gc_t) k_t into Wt; S scaled by e^gn
+            const int t = i / (D / 4), d4 = (i % (D / 4)) * 4;
+            float4 k4 = make_float4(0, 0, 0, 0);
+            if (t < n) {
+                k4 = *(const float4*) (kn + ((int64_t) (t0 + t) * Hk + hk) * D + d4);
+                const float f = M.ef[t];
+                k4.x *= f; k4.y *= f; k4.z *= f; k4.w *= f;
+            }
+            *(float4*) &M.Wt[t][d4] = k4;
+        }
+        const float eg = __expf(gn);
+        for (int i = tid; i < kGJ * D; i += 256) M.S[i / D][i % D] *= eg;
+        __syncthreads();
+        {   // S[16][128] += Up^T[16][32] Kd[32][128]: warp w the columns 16w..
+            wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc;
+            wmma::load_matrix_sync(acc, &M.S[0][warp * 16], kTL, wmma::mem_row_major);
+#pragma unroll
+            for (int kk = 0; kk < kGC; kk += 8) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::col_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> fb;
+                wmma::load_matrix_sync(fa, &M.Up[kk][0], kTU);   // A[m][k] = Up[k][m]
+                wmma::load_matrix_sync(fb, &M.Wt[kk][warp * 16], kTL);
+                mma_3xtf32(acc, fa, fb);
+            }
+            wmma::store_matrix_sync(&M.S[0][warp * 16], acc, kTL, wmma::mem_row_major);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < kGJ * D; i += 256) S[((int64_t) h * D + j0 + i / D) * D + i % D] = M.S[i / D][i % D];
+}
+}  // namespace
+
+size_t gdn_chunked_scratch(int R, int H, int Hk, int D) {
+    return ((size_t) R * Hk * D * 2 + (size_t) R * H * 2 + (size_t) R * H * D * 2 + (size_t) R * H * kGC + (size_t) R * H) * 4 + 1024;
+}
+void gdn_chunked(float* S, float* logk, float* logd, float* logg, const int* n_commit, const float* cs, int64_t cd, int kd,
+                 const float* ba, const float* dt_bias, const float* a, float* out, int H, int Hk, int D, int R, int G,
+                 float eps, float qsc, void* scratch, cudaStream_t s) {
+    if (D != kGD || H % Hk) throw std::runtime_error("gdn_chunked: D = 128");
+    float* p = (float*) scratch;
+    float* qn = p; p += (size_t) R * Hk * D;
+    float* kn = p; p += (size_t) R * Hk * D;
+    float* bg = p; p += (size_t) R * H * 2;
+    float* Wd = p; p += (size_t) R * H * D;
+    float* Ud = p; p += (size_t) R * H * D;
+    float* QK = p; p += (size_t) R * H * kGC;
+    float* Gc = p;
+    const int ls = (R - 1) / G * G;
+    const int nch = (ls + kGC - 1) / kGC + (R > ls ? 1 : 0);
+    k_gdnc_prep<<<dim3((unsigned) R, (unsigned) Hk), kGD, 0, s>>>(cs, cd, kd, ba, dt_bias, a, H, Hk, eps, qsc, qn, kn, bg);
+    k_gdnc_commit<<<dim3((unsigned) H, (unsigned) kGD), kGD, 0, s>>>(S, logk, logd, logg, n_commit, H);
+    const int smem = (kGC * (kGD + 1) + 2 * kGC * (kGC + 1)) * 4;
+    static bool attr = false;
+    if (!attr) { cudaFuncSetAttribute(k_gdnc_intra, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); attr = true; }
+    k_gdnc_intra<<<dim3((unsigned) nch, (unsigned) H), 256, smem, s>>>(cs, cd, kd, qn, kn, bg, H, Hk, R, ls, Wd, Ud, QK, Gc);
+    static const bool tci = !std::getenv("RUBY_GDN_TC") || std::atoi(std::getenv("RUBY_GDN_TC")) != 0;
+    if (tci) {
+        static bool attr2 = false;
+        if (!attr2) {
+            const int plain = std::getenv("RUBY_GDN_TC") && std::atoi(std::getenv("RUBY_GDN_TC")) == 2;
+            cudaMemcpyToSymbol(g_gdn_tf32_plain, &plain, sizeof plain);
+            cudaFuncSetAttribute(k_gdnc_inter_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(GdncTcSmem));
+            attr2 = true;
+        }
+        k_gdnc_inter_tc<<<dim3((unsigned) H, (unsigned) (kGD / kGJ)), 256, sizeof(GdncTcSmem), s>>>(
+            S, qn, kn, bg, Wd, Ud, QK, Gc, logk, logd, logg, out, H, Hk, R, ls, 1.0f / sqrtf((float) kGD));
+    } else
+    k_gdnc_inter<<<dim3((unsigned) H, (unsigned) (kGD / kGJ)), 256, 0, s>>>(S, qn, kn, bg, Wd, Ud, QK, Gc, logk, logd, logg,
+                                                                            out, H, Hk, R, ls, 1.0f / sqrtf((float) kGD));
+    check("gdn_chunked");
+}
+
+void gdn_chunk_fused(float* S, float* logk, float* logd, float* logg, const int* n_commit, const float* cs, int64_t cd,
+                     int kd, const float* ba, const float* dt_bias, const float* a, float* out, int H, int Hk, int D,
+                     int R, int G, float eps, float qsc, cudaStream_t s) {
+    if (D != 128 || G > 8) throw std::runtime_error("gdn_chunk_fused: D = 128, G <= 8");
+    const int smem = 128 * 128 * 4;
+    static bool attr = false;
+    if (!attr) {
+        if (cudaFuncSetAttribute(k_gdn_chunk<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+            throw std::runtime_error("gdn_chunk_fused: shared memory");
+        attr = true;
+    }
+    k_gdn_chunk<128><<<H, 128, smem, s>>>(S, logk, logd, logg, n_commit, cs, cd, kd, ba, dt_bias, a, out, H, Hk, R, G, eps, qsc);
+    check("gdn_chunk_fused");
+}
 
 }  // namespace ruby::k

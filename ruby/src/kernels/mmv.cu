@@ -27,7 +27,7 @@ __global__ void k_dequant(const uint8_t* w, int64_t nrows, int64_t ngroups, size
 // the warps' sums added in order through shared memory. (Not llama.cpp's order: within acceptance rule 1, ~1e-7.)
 template <T t, int NT, int WPR>
 __global__ void __launch_bounds__(256) k_mmvw(const uint8_t* w0, float* y0, int64_t n0, const uint8_t* w1, float* y1,
-                                              int64_t n1, int64_t ncols, size_t row_bytes, const float* x) {
+                                              int64_t n1, int64_t ncols, size_t row_bytes, const float* x, int ntok) {
     constexpr int RPB = 8 / WPR;
     const int64_t b0 = (n0 + RPB - 1) / RPB;
     const bool second = (int64_t) blockIdx.x >= b0;
@@ -38,54 +38,64 @@ __global__ void __launch_bounds__(256) k_mmvw(const uint8_t* w0, float* y0, int6
     const int64_t r = ((int64_t) blockIdx.x - (second ? b0 : 0)) * RPB + rl;
     const bool valid = r < nrows;
     const uint8_t* row = w + (valid ? r : 0) * row_bytes;
-    float acc[NT] = {};
     const int64_t ng = ncols / 8, step = 32 * WPR;
-    int64_t g = sub * 32 + lane;
-    if (valid) {
-        for (; g + step < ng; g += 2 * step) {
-            float o[8], o2[8];
-            q::Fmt<t>::deq8(row, g, o);
-            q::Fmt<t>::deq8(row, g + step, o2);
+    __shared__ float part[8][NT];
+    // wide (prefill): column tiles of NT, each exactly the one-launch arithmetic (columns past ntok repeat the last)
+    for (int c0 = 0; c0 < ntok; c0 += NT) {
+        const float* xt[NT];
 #pragma unroll
-            for (int tk = 0; tk < NT; ++tk) {
-                const float* xa = x + tk * ncols + g * 8;
-                const float* xb = x + tk * ncols + (g + step) * 8;
-                const float4 a = *(const float4*) xa, b = *(const float4*) (xa + 4);
-                const float4 c = *(const float4*) xb, d = *(const float4*) (xb + 4);
-                acc[tk] += o[0] * a.x + o[1] * a.y + o[2] * a.z + o[3] * a.w + o[4] * b.x + o[5] * b.y + o[6] * b.z + o[7] * b.w;
-                acc[tk] += o2[0] * c.x + o2[1] * c.y + o2[2] * c.z + o2[3] * c.w + o2[4] * d.x + o2[5] * d.y + o2[6] * d.z + o2[7] * d.w;
+        for (int tk = 0; tk < NT; ++tk) xt[tk] = x + (int64_t) min(c0 + tk, ntok - 1) * ncols;
+        float acc[NT] = {};
+        int64_t g = sub * 32 + lane;
+        if (valid) {
+            for (; g + step < ng; g += 2 * step) {
+                float o[8], o2[8];
+                q::Fmt<t>::deq8(row, g, o);
+                q::Fmt<t>::deq8(row, g + step, o2);
+#pragma unroll
+                for (int tk = 0; tk < NT; ++tk) {
+                    const float* xa = xt[tk] + g * 8;
+                    const float* xb = xt[tk] + (g + step) * 8;
+                    const float4 a = *(const float4*) xa, b = *(const float4*) (xa + 4);
+                    const float4 c = *(const float4*) xb, d = *(const float4*) (xb + 4);
+                    acc[tk] += o[0] * a.x + o[1] * a.y + o[2] * a.z + o[3] * a.w + o[4] * b.x + o[5] * b.y + o[6] * b.z + o[7] * b.w;
+                    acc[tk] += o2[0] * c.x + o2[1] * c.y + o2[2] * c.z + o2[3] * c.w + o2[4] * d.x + o2[5] * d.y + o2[6] * d.z + o2[7] * d.w;
+                }
+            }
+            if (g < ng) {
+                float o[8];
+                q::Fmt<t>::deq8(row, g, o);
+#pragma unroll
+                for (int tk = 0; tk < NT; ++tk) {
+                    const float4 a = *(const float4*) (xt[tk] + g * 8);
+                    const float4 b = *(const float4*) (xt[tk] + g * 8 + 4);
+                    acc[tk] += o[0] * a.x + o[1] * a.y + o[2] * a.z + o[3] * a.w + o[4] * b.x + o[5] * b.y + o[6] * b.z + o[7] * b.w;
+                }
             }
         }
-        if (g < ng) {
-            float o[8];
-            q::Fmt<t>::deq8(row, g, o);
-#pragma unroll
-            for (int tk = 0; tk < NT; ++tk) {
-                const float4 a = *(const float4*) (x + tk * ncols + g * 8);
-                const float4 b = *(const float4*) (x + tk * ncols + g * 8 + 4);
-                acc[tk] += o[0] * a.x + o[1] * a.y + o[2] * a.z + o[3] * a.w + o[4] * b.x + o[5] * b.y + o[6] * b.z + o[7] * b.w;
-            }
-        }
-    }
-#pragma unroll
-    for (int tk = 0; tk < NT; ++tk)
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) acc[tk] += __shfl_xor_sync(0xffffffffu, acc[tk], off);
-    if constexpr (WPR > 1) {
-        __shared__ float part[8][NT];
-        if (lane == 0)
-#pragma unroll
-            for (int tk = 0; tk < NT; ++tk) part[warp][tk] = acc[tk];
-        __syncthreads();
-        if (sub != 0) return;
 #pragma unroll
         for (int tk = 0; tk < NT; ++tk)
 #pragma unroll
-            for (int k = 1; k < WPR; ++k) acc[tk] += part[warp + k][tk];
-    }
-    if (lane == 0 && valid)
+            for (int off = 16; off > 0; off >>= 1) acc[tk] += __shfl_xor_sync(0xffffffffu, acc[tk], off);
+        bool lead = true;
+        if constexpr (WPR > 1) {
+            if (c0 > 0) __syncthreads();
+            if (lane == 0)
 #pragma unroll
-        for (int tk = 0; tk < NT; ++tk) y[tk * nrows + r] = acc[tk];
+                for (int tk = 0; tk < NT; ++tk) part[warp][tk] = acc[tk];
+            __syncthreads();
+            lead = sub == 0;
+            if (lead)
+#pragma unroll
+                for (int tk = 0; tk < NT; ++tk)
+#pragma unroll
+                    for (int k = 1; k < WPR; ++k) acc[tk] += part[warp + k][tk];
+        }
+        if (lead && lane == 0 && valid)
+#pragma unroll
+            for (int tk = 0; tk < NT; ++tk)
+                if (c0 + tk < ntok) y[(int64_t) (c0 + tk) * nrows + r] = acc[tk];
+    }
 }
 
 // rows ids[i] of a table (host-mapped or device) dequantized: out [n][ncols]
@@ -338,29 +348,29 @@ int wpr_for(int64_t ncols) {
 }
 template <T t, int NT>
 void launch_w(int wpr, const void* w0, float* y0, int64_t n0, const void* w1, float* y1, int64_t n1, int64_t ncols,
-              size_t row_bytes, const float* x, cudaStream_t s) {
+              size_t row_bytes, const float* x, int ntok, cudaStream_t s) {
     const int rpb = 8 / wpr;
     const dim3 grid((unsigned) ((n0 + rpb - 1) / rpb + (n1 + rpb - 1) / rpb));
     const uint8_t *a = (const uint8_t*) w0, *b = (const uint8_t*) w1;
     switch (wpr) {
-    case 1: k_mmvw<t, NT, 1><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x); break;
-    case 2: k_mmvw<t, NT, 2><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x); break;
-    case 4: k_mmvw<t, NT, 4><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x); break;
-    default: k_mmvw<t, NT, 8><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x); break;
+    case 1: k_mmvw<t, NT, 1><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x, ntok); break;
+    case 2: k_mmvw<t, NT, 2><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x, ntok); break;
+    case 4: k_mmvw<t, NT, 4><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x, ntok); break;
+    default: k_mmvw<t, NT, 8><<<grid, 256, 0, s>>>(a, y0, n0, b, y1, n1, ncols, row_bytes, x, ntok); break;
     }
 }
 void mmvw(int type, const void* w0, int64_t n0, float* y0, const void* w1, int64_t n1, float* y1, int64_t ncols,
           size_t row_bytes, const float* x, int nt, cudaStream_t s, const char* what) {
     if (ncols % 8) throw std::runtime_error(std::string(what) + ": ncols must be a multiple of 8");
-    if (nt < 1 || nt > kMaxTok) throw std::runtime_error(std::string(what) + ": nt out of range");
+    if (nt < 1) throw std::runtime_error(std::string(what) + ": nt out of range");
     const int wpr = wpr_for(ncols);
     const bool ok = dispatch(type, [&](auto tc) {
         constexpr T t = decltype(tc)::value;
         switch (nt) {
-        case 1: launch_w<t, 1>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, s); break;
-        case 2: launch_w<t, 2>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, s); break;
-        case 3: launch_w<t, 3>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, s); break;
-        default: launch_w<t, 4>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, s); break;
+        case 1: launch_w<t, 1>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, 1, s); break;
+        case 2: launch_w<t, 2>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, 2, s); break;
+        case 3: launch_w<t, 3>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, 3, s); break;
+        default: launch_w<t, 4>(wpr, w0, y0, n0, w1, y1, n1, ncols, row_bytes, x, nt, s); break;
         }
     });
     if (!ok) throw std::runtime_error(std::string(what) + ": unsupported type " + std::to_string(type));

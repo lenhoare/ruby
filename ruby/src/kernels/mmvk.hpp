@@ -22,4 +22,10 @@ void mmvk_ptrs_shared(int type, const void* const* ptrs, int njobs, int64_t nrow
 void mmvk(int type, const void* w, int64_t nrows, int64_t ncols, size_t row_bytes, const int8_t* xq, const float* xd,
           float* y, cudaStream_t s);
 
+// wide prefill: expert e's jobs jobs[off[e] .. off[e + 1]) (expert_csr), weights w[e] (null: skipped); y[j][nrows] as
+// mmvk_ptrs, per column bit-identical; w2/y2: a second matrix set on the same jobs (or null)
+void expert_csr(const int* ids, int nj, int nexp, int* off, int* jobs, cudaStream_t s);
+void mmvk_wide(int type, const void* const* w, float* y, const void* const* w2, float* y2, const int* off,
+               const int* jobs, int nexp, int64_t nrows, int64_t ncols, size_t row_bytes, const int8_t* xq,
+               const float* xd, int x_div, cudaStream_t s, int ws = 1);   // ws: w[e * ws]
 }  // namespace ruby::k

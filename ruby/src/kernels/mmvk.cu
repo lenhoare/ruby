@@ -8,6 +8,7 @@
 // a given CPU build's SIMD kernel; the integer part is exact by construction.
 #include "mmvk.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -465,6 +466,68 @@ __global__ void __launch_bounds__(256, MMVK_MINB) k_mmvk_multi(const void* const
     }
 }
 
+// Wide (prefill): block (bx, e) does expert e's rows for every job routed to it (jobs[off[e] .. off[e + 1])), in
+// tiles of 4 columns, each column exactly mmvk_cols' arithmetic (a short tile repeats its last job: same value, same
+// place). blockIdx.y >= nexp: the second matrix set (w2 -> y2, the up projections with the gates). Row chunks
+// blockIdx.x, + gridDim.x, ...: the table copy amortized.
+template <ggml_type type, int WM>
+__global__ void __launch_bounds__(256) k_mmvk_wide(const void* const* w1, float* __restrict__ y1, const void* const* w2,
+                                                   float* __restrict__ y2, const int* __restrict__ off,
+                                                   const int* __restrict__ jobs, int nexp, int nrows, int ncols,
+                                                   size_t row_bytes, const int8_t* __restrict__ xq,
+                                                   const float* __restrict__ xd, int x_div, int ws) {
+    const int e = blockIdx.y % nexp;
+    const void* const* wt = blockIdx.y >= nexp ? w2 : w1;
+    float* y = blockIdx.y >= nexp ? y2 : y1;
+    const int j0 = off[e], j1 = off[e + 1];
+    const void* w = wt[(int64_t) e * ws];
+    if (j0 == j1 || !w) return;
+    tab_load<type>();
+    __syncthreads();
+    const int nsub = ncols / 32, L = mmvk_lanes(nsub), rpw = 32 / L;
+    const int nbx = (nrows + 8 * rpw - 1) / (8 * rpw);
+    for (int bx = blockIdx.x; bx < nbx; bx += gridDim.x) {
+        const int r = (bx * 8 + threadIdx.x / 32) * rpw + (threadIdx.x % 32) / L;
+        int c0 = j0;
+        if constexpr (WM == 16) {
+            for (; c0 + 8 < j1; c0 += 16) {   // 16 columns a weight decode
+                int mj[16];
+                for (int c = 0; c < 16; ++c) mj[c] = jobs[min(c0 + c, j1 - 1)];
+                mmvk_cols<type, 16>(w, nrows, ncols, row_bytes, xq, xd, x_div, y, mj, r);
+            }
+        }
+        if constexpr (WM >= 8) {
+            for (; c0 + 4 < j1; c0 += 8) {   // 8 columns a weight decode (the tail: 4 at a time)
+                int mj[8];
+                for (int c = 0; c < 8; ++c) mj[c] = jobs[min(c0 + c, j1 - 1)];
+                mmvk_cols<type, 8>(w, nrows, ncols, row_bytes, xq, xd, x_div, y, mj, r);
+            }
+        }
+        for (; c0 < j1; c0 += 4) {
+            int mj[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) mj[c] = jobs[min(c0 + c, j1 - 1)];
+            mmvk_cols<type, 4>(w, nrows, ncols, row_bytes, xq, xd, x_div, y, mj, r);
+        }
+    }
+}
+
+// the jobs of each expert: off [nexp + 1], jobs grouped by expert (one block; order within an expert is free)
+__global__ void k_expert_csr(const int* ids, int nj, int nexp, int* off, int* jobs) {
+    __shared__ int cnt[1024], pos[1024];
+    for (int i = threadIdx.x; i < nexp; i += blockDim.x) cnt[i] = 0;
+    __syncthreads();
+    for (int j = threadIdx.x; j < nj; j += blockDim.x) atomicAdd(&cnt[ids[j]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int a = 0;
+        for (int i = 0; i < nexp; ++i) { off[i] = a; pos[i] = a; a += cnt[i]; }
+        off[nexp] = a;
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < nj; j += blockDim.x) jobs[atomicAdd(&pos[ids[j]], 1)] = j;
+}
+
 template <typename F>
 bool dispatch(int type, F&& f) {
     switch ((ggml_type) type) {
@@ -533,6 +596,34 @@ void mmvk_ptrs_shared(int type, const void* const* ptrs, int njobs, int64_t nrow
 void mmvk(int type, const void* w, int64_t nrows, int64_t ncols, size_t row_bytes, const int8_t* xq, const float* xd,
           float* y, cudaStream_t s) {
     launch(type, nullptr, w, 1, nrows, ncols, row_bytes, xq, xd, 1, y, s);
+}
+
+
+void expert_csr(const int* ids, int nj, int nexp, int* off, int* jobs, cudaStream_t s) {
+    if (nexp > 1024) throw std::runtime_error("expert_csr: at most 1024 experts");
+    k_expert_csr<<<1, 1024, 0, s>>>(ids, nj, nexp, off, jobs);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("expert_csr: ") + cudaGetErrorString(e));
+}
+
+void mmvk_wide(int type, const void* const* w, float* y, const void* const* w2, float* y2, const int* off,
+               const int* jobs, int nexp, int64_t nrows, int64_t ncols, size_t row_bytes, const int8_t* xq,
+               const float* xd, int x_div, cudaStream_t s, int ws) {
+    if (ncols % 256 || ncols < 256) throw std::runtime_error("mmvk_wide: ncols must be a multiple of 256");
+    static const int gx = std::getenv("RUBY_WIDE_GX") ? std::atoi(std::getenv("RUBY_WIDE_GX")) : 8;
+    const int nsub = (int) (ncols / 32), L = mmvk_lanes(nsub), rpb = 8 * (32 / L);
+    const int nbx = (int) ((nrows + rpb - 1) / rpb);
+    const dim3 grid((unsigned) std::min(nbx, gx), nexp * (w2 ? 2 : 1));
+    const bool ok = dispatch(type, [&](auto tc) {
+        constexpr ggml_type t = decltype(tc)::value;
+        static const int wm = std::getenv("RUBY_WIDE_M") ? std::atoi(std::getenv("RUBY_WIDE_M")) : 8;
+        if (wm == 16) k_mmvk_wide<t, 16><<<grid, 256, 0, s>>>(w, y, w2, y2, off, jobs, nexp, (int) nrows, (int) ncols, row_bytes, xq, xd, x_div, ws);
+        else if (wm == 8) k_mmvk_wide<t, 8><<<grid, 256, 0, s>>>(w, y, w2, y2, off, jobs, nexp, (int) nrows, (int) ncols, row_bytes, xq, xd, x_div, ws);
+        else k_mmvk_wide<t, 4><<<grid, 256, 0, s>>>(w, y, w2, y2, off, jobs, nexp, (int) nrows, (int) ncols, row_bytes, xq, xd, x_div, ws);
+    });
+    if (!ok) throw std::runtime_error("mmvk_wide: unsupported type " + std::to_string(type));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("mmvk_wide: ") + cudaGetErrorString(e));
 }
 
 }  // namespace ruby::k

@@ -281,3 +281,87 @@ ruby-engine fix: the model's VRAM budget now reserves the run's KV cache (mo.ctx
 Sizing (code stream, --ctx reserve): arena 7.20 / 6.30 / 5.40 / 3.59 GiB at 0 / 32k / 64k / 128k
   (6157 / 5339 / 4518 / 2879 trunk experts); routed resident 95.0 / 94.3 / 91.8 / 87.1%; 160 / 145 / 148 / 140 tok/s.
   KV per token: fp32 50.25 KiB, fp16 28.25 KiB (22 K/V + 6.25 QSA indexer keys), Q8_0 17.94, Q8_0 + raw-key ring 12.94.
+
+## M5.2 wide prefill (exact) — 2026-12-11, uncommitted
+Middle prefill passes replaced by chunks (<= 510 rows, sized from free VRAM, equal-split): dense/float mat-vecs in
+column tiles (k_mmvq_w distributed reduction, NC 8; k_mmvw tiles), experts per (expert, job list) (k_mmvk_wide, 8
+columns per decode), GDN/conv/PLE-dconv chunk kernels emulating the W=3 group commits, indexer+attention in W-row
+groups, every expert on the GPU (missing ones staged per layer per chunk, double-buffered on the copy stream), MTP
+catch-up over the chunk, cache seeded by replaying the last chunk's routing through the policy (RUBY_WIDE=0: off).
+Exactness: lockstep 0 differ (552-token code prompt, chunk 3 and 255; qsa-long 2652 tokens incl. QSA, chunk 147 with
+seeding); ruby-wbench: every dense shape and expert type bitwise equal to the 3-column launches; RUBY_WIDE=0 stream
+hash = old binary. Rule-3 numbers carry over unchanged (same arithmetic).
+Prefill (long-code, --ctx prompt+512, -n 200, while):
+  2k:  7.16 s (286 tok/s) vs 10.98 s (187)   chunk 108; post-prefill residency 97.11% (W=3 path 99.23%)
+  20k: 111.4 s (184 tok/s) vs 128.5 s (159)  chunk 45 (VRAM), staging 2.36 TB copied: PCIe-bound; residency 93.49% vs 96.35%
+  64k: 466.8 s = W=3 path 466.1 s (140)      wide off: no VRAM for a chunk
+Kernel limits (510 cols): exact dense 0.6-1.9 TMAC/s, experts 1.5-2.0 TMAC/s (per-column llama arithmetic is
+instruction-bound). 1k profile: mmvq 43%, experts 28%, attention 8.5%, float mmv 7%, GDN chunk 6%.
+
+## M5.2 layer-major + tensor cores — 2026-12-12, uncommitted
+Layer-major (wide_prefill): every chunk through layer l, then layer l+1; residual of the whole span in pinned host
+memory; a layer's missing experts staged ONCE per prompt (20k: 5.2 GB copied, was 2.36 TB); one staging buffer when
+VRAM is short. Cache seed = the whole prompt's routing replayed through the policy (up to 4096 windows), then only the
+slots whose content changed are copied. Exact path (RUBY_TC=0): lockstep 0 differ (qsa-long 2652 tok, chunk 141).
+Tensor cores (src/kernels/tgemm.cu, default RUBY_TC=1 = dense quantized + BF16/F16 mat-vecs; 3 = experts too): weights
+deq8 -> fp16 tiles, fp16 activations (power-of-two column scale), fp32 accumulation (WMMA). Error vs exact path
+5e-3 rel = the exact path's own Q8 activation rounding (BF16 2e-4). Experts on TC slower at ~5 jobs/expert (decode-bound).
+KL vs float ref, doc stream (prefill 6066, 513 forced positions after it; ruby-engine --kl-ref --score-from):
+  llama.cpp 6.86e-3 / p99 0.100 / top1 98.05% | W=3 path 6.29e-3 / 0.051 / 97.08 | exact wide 6.41e-3 / 0.085 / 98.05
+  TC dense 5.17e-3 / 0.067 / 97.27 | TC dense+experts 4.19e-3 / 0.050 / 98.05  -> rule 3 PASS (better than llama.cpp)
+Prefill (long-code, --ctx prompt+512, while), post-prefill decode residency (W=3 path in brackets):
+  layer-major exact:  2k 7.37 s 278 tok/s 99.28% (99.23) | 20k 88.8 s 231 tok/s 96.28% (96.35) | 64k 331.5 s 198 tok/s 91.93% (89.81)
+  + TC dense:         2k 6.02 s 340 tok/s 99.27%         | 20k 82.5 s 248 tok/s 94.74%         | 64k 267.9 s 245 tok/s 91.48%
+2k profile with TC dense (5.0 s GPU): experts (exact mmvk) 29%, tgemm 24%, attention (per-row kernels) 20%, float mmv 9%, GDN 8%.
+
+## M5.2 steps 1-2: MMQ + grouped FFN + tensor-core prefill attention — 2026-12-12, uncommitted
+- src/kernels/mmq_port.cu: llama.cpp's MMQ (ref ggml-cuda mmq.cuh + quantize.cu compiled in; MIT) driven by ruby's
+  own launcher: one tile kernel for dense and experts, per-expert weight pointer table (cache slots / staging), tile
+  list from the jobs' CSR, split-K for dense matrices with few row tiles. IQ1_M (no MMQ) -> fp16 tgemm. RUBY_TC bits:
+  1 dense, 2 experts, 4 MMQ (default 7). wbench 700 cols: experts 5.1-6.2 TMAC/s (exact 1.6-1.9), big dense 8-9.8.
+- tgemm: shared-memory codebook tables (scattered global lookups were the cost), BK 128.
+- FFN half of each layer over groups of ~280-470 rows (arena-bound), attention/GDN half per chunk.
+- k_attn_prefill (ops.cu): block per (row, kv head), 8 q heads x 32-cell tiles, fp16 WMMA m8n32k16, online softmax;
+  QSA selection still per W rows (same semantics), attention over the whole chunk (RUBY_TC_ATTN=0: old kernels).
+KL doc stream (513 pos after a 6066 prefill), samples over chunk sizes:
+  MMQ: mean 6.35 / 7.45 / 7.76e-3, p99 0.088-0.098 | + prefill attention: 7.39 / 7.20e-3, p99 0.107 / 0.106
+  llama.cpp 6.86e-3 / 0.100 -> mean inside our spread; p99 at the 5-position tail level, +7%.
+Prefill (long-code, --ctx prompt+512, while), post-prefill residency:
+  2k 3.51 s 583 tok/s 99.18% | 20k 44.0 s 466 tok/s 94.88% | 64k 192.2 s 341 tok/s 89.79%   (W=3 path: 187/159/140)
+2k GPU profile before the attention kernel: MMQ 985 ms, attention 983 (pv 699), GDN chunk 418, mmvw 163.
+
+== M5.2 steps 4-6: chunked GDN + tensor-core QSA scoring + memory/launch work (2026-12-12) ==
+gdn_chunked (ops.cu, RUBY_TC_GDN=0 = old k_gdn_chunk): WY chunk form, 32-token chunks (k_gdnc_prep/commit/intra/inter);
+  state left at the last W group's start with that group logged, as before. 2k: GDN 418 -> ~380 ms GPU.
+k_qsa_score_tc (RUBY_TC_QSA=0 = old): fp16 WMMA, 64 pools x 16 rows a block; one selection over the whole chunk
+  (a row only scores pools complete at its position; causal per row, top-k unchanged). 8k at fixed chunk 180: 14.07 -> 13.25 s.
+Memory: measured arena per row (GDN 291 KiB, attention 253, FFN 381 -> 349 with g/u/down aliased, PLE and MTP layers run in
+  half chunks); wide_row_bytes() replaces the 0.75 MiB guess; FFN groups decoupled from the chunk; margin 256 -> 128 MiB.
+  Chunks 2k 207 -> 411, 20k 270 -> 489, 64k 108 -> 303.
+Seed copies on the copy stream under the MTP catch-up: RUBY_WIDE_SEED_EARLY=1 (off: ~30 ms at 2k, none at 64k).
+KL gate (doc, 513 positions): RUBY_WIDE 510: 7.16e-3 p99 0.079 top1 97.47%; 150: 6.09e-3 p99 0.086 top1 97.66%
+  (before these steps 7.39e-3 / p99 0.107). Lockstep RUBY_TC=0 qsa-long chunk 141: 0 differ.
+Series (prefill, decode residency after):
+  2k   3.23 s =  634 tok/s, 99.25%   (was 583)
+  20k 29.18 s =  702 tok/s, 94.86%   (was 466)
+  64k 102.3 s =  641 tok/s, 89.45%   (was 341; 64k residency varies 89-94% run to run with the decode text)
+Decode: 134 tok/s at 2k, 123 at 20k, 93.5 at 64k (unchanged).
+
+== M5.2 final pass: residual I/O off the compute stream, fused gate/up MMQ, tensor-core cross-chunk GDN (2026-12-12) ==
+Found: ~510 ms of 2k (all lengths ~0.25 ms/token) was the residual round trip (H2D/D2H, 26 GB/s) serialized on st.
+  WDDM runs all copies one at a time in submission order (any stream), so: one flat segment sequence (per layer the
+  chunks then the FFN groups), residual in on st_io one segment ahead (across pipe boundaries), out on st_io2, each
+  input waiting only for its rows' last writer (per-segment events); two in / two out buffers (rows: chunk or group,
+  wide_io_rows = 1.25 R) outside the arena; positions on the device once per prompt (a per-chunk copy queued behind
+  staging); expert staging in 4 MiB pieces trickled between segments, flushed before the FFN that reads it.
+  RUBY_WIDE_IO=0 = copies on st. 2k GPU gaps 515 -> ~60 ms.
+Fused gate+up MMQ (one grid, one Q8_1 activation image; RUBY_MMQ_GU=0 off).
+k_gdnc_inter_tc: W S^T, Q S^T and S += U'^T (e^(gn-gc) K) as WMMA m16n16k8 split-TF32 (3 products, ~fp32);
+  RUBY_GDN_TC=0 SIMT, =2 plain TF32 (p99 0.092 at chunk 150 - not used). 2k: 242 -> 124 ms.
+KL gate (doc): RUBY_WIDE 510: 6.25e-3 p99 0.058 top1 98.44%; 150: 6.08e-3 p99 0.074 top1 96.49% (llama.cpp 6.86e-3 / 0.100).
+Lockstep RUBY_TC=0 qsa-long chunk 141: 0 differ.
+Series (prefill, decode residency after):
+  2k   2.42 s =  846 tok/s, 99.25%   (was 634)
+  20k 22.91 s =  894 tok/s, 94.98%   (was 702)
+  64k 79.09 s =  829 tok/s, 93.04%   (was 641; chunks 303 -> 435)
+Decode unchanged: 134 / 123 / 93.5 tok/s.

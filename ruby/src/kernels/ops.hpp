@@ -129,7 +129,7 @@ inline int qsa_list_cap(int top, int stride) { return std::min(stride, top + 1) 
 // tmp [R][D], ipos [R], score [R][stride] scratch.
 void qsa_select_rows(const float* kraw, float* q, float* kraw_cache, float* pool_cache, const float* k_norm_w,
                      const float* q_norm_w, const int* pos, int R, int Hi, int D, int n_rot, float base, float eps,
-                     float* tmp, int* ipos, float* score, const QsaSel& qs, cudaStream_t s);
+                     float* tmp, int* ipos, float* score, const QsaSel& qs, cudaStream_t s, bool tc = false);
 void attention(const float* q, const float* K, const float* V, float* out, int T, int H, int Hkv, int D, float scale,
                cudaStream_t s, int flags = 0, float* probs = nullptr, const QsaSel& qsel = {});
 
@@ -151,10 +151,27 @@ void attention_rows(const float* q, const float* K, const float* V, float* out, 
                     int D, float scale, int R, cudaStream_t s, int flags, const QsaSel& qsel = {});
 // the fp16 cache (uint16_t = __half bits): the same values as the fp32 cache of fp16-rounded rows, half the bytes
 void kv_store_rows_h(const float* x, uint16_t* cache, const int* pos, int64_t row, int R, cudaStream_t s);
+// wide prefill: rows' attention on tensor cores (head size 256, H = 8 Hkv; not bit-identical to attention_rows_h)
+void attention_prefill_h(const float* q, const uint16_t* K, const uint16_t* V, float* out, const int* pos, int H, int Hkv,
+                         int D, float scale, int R, cudaStream_t s, const QsaSel& qsel = {});
 void attention_rows_h(const float* q, const uint16_t* K, const uint16_t* V, float* out, const int* pos, int T_max, int H,
                       int Hkv, int D, float scale, int R, cudaStream_t s, int flags, const QsaSel& qsel = {});
 void ple_gate_rows(const float* kn, const float* qn, const float* val, float* gv, int ne, int hc, int R, cudaStream_t s);
 void scale_silu_rows(float* li, int64_t nr, float* lo, int64_t lr, float sc, int R, cudaStream_t s, void* yq = nullptr);
 void gdn_gate_rows(const float* ba, const float* dt_bias, const float* a, float* bw, float* gw, int Hv, int R, cudaStream_t s);
 
+// wide prefill: R tokens in groups of G, each exactly its window kernel (conv_window_silu, dconv_window,
+// gdn_window_fused) with the commits between them; left committed to the last group's start with it logged
+void conv_chunk_silu(float* state, float* log, const int* n_commit, const float* x, int64_t xs, const float* w,
+                     float* y, int C, int K, int R, int G, cudaStream_t s);
+void dconv_chunk(float* hist, float* log, const int* n_commit, const float* x, const float* w, float* y, int C, int K,
+                 int dil, int R, int G, cudaStream_t s);
+// wide prefill on the chunkwise (WY) form: gdn_chunk_fused's state and log contract, not bit-identical to it
+size_t gdn_chunked_scratch(int R, int H, int Hk, int D);
+void gdn_chunked(float* S, float* logk, float* logd, float* logg, const int* n_commit, const float* cs, int64_t cd, int kd,
+                 const float* ba, const float* dt_bias, const float* a, float* out, int H, int Hk, int D, int R, int G,
+                 float eps, float qsc, void* scratch, cudaStream_t s);
+void gdn_chunk_fused(float* S, float* logk, float* logd, float* logg, const int* n_commit, const float* cs, int64_t cd,
+                     int kd, const float* ba, const float* dt_bias, const float* a, float* out, int H, int Hk, int D,
+                     int R, int G, float eps, float qsc, cudaStream_t s);
 }  // namespace ruby::k

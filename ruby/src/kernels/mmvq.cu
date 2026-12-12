@@ -72,7 +72,7 @@ struct Segs {
 // RPB is chosen for speed (more independent loads per thread). Rows past the end read the last row (not stored).
 template <ggml_type type, int NC, int RPB>
 __launch_bounds__(nwarps_for(type) * 32, 1) __global__
-void k_mmvq(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y) {
+void k_mmvq(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y, int ntok) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = vdr_for(type);
@@ -96,41 +96,111 @@ void k_mmvq(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int s
     const int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps * warp_size / qi;
 
-    float tmp[NC][RPB] = {{0.0f}};
     int roff[RPB];
 #pragma unroll
     for (int i = 0; i < RPB; ++i) roff[i] = min(row0 + i, nrows - 1) * stride_row_x;
+    __shared__ float tmp_shared[nwarps - 1 > 0 ? nwarps - 1 : 1][NC][RPB][warp_size];
+    dst += row0;
 
-    for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk / QK8_1);
-        const int kqs = vdr * (tid % (qi / vdr));
+    // wide (prefill): the columns in tiles of NC, each tile exactly the one-launch arithmetic (columns past ntok
+    // repeat the last one and are not stored); the block's weight rows stay in L1 across the tiles
+    for (int c0 = 0; c0 < ntok; c0 += NC) {
+        int cy[NC];
+#pragma unroll
+        for (int j = 0; j < NC; ++j) cy[j] = min(c0 + j, ntok - 1) * stride_col_y;
+        float tmp[NC][RPB] = {{0.0f}};
+        for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk / QK8_1);
+            const int kqs = vdr * (tid % (qi / vdr));
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                for (int i = 0; i < RPB; ++i)
+                    tmp[j][i] += vec_dot_q_cuda(vx, &vy[cy[j] + kby], roff[i] + kbx, kqs);
+            }
+        }
+        if (c0 > 0) __syncthreads();   // warp 0 has read the last tile's partial sums
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j)
+#pragma unroll
+                for (int i = 0; i < RPB; ++i) tmp_shared[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+        }
+        __syncthreads();
+        if (threadIdx.y > 0) continue;
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
 #pragma unroll
-            for (int i = 0; i < RPB; ++i)
-                tmp[j][i] += vec_dot_q_cuda(vx, &vy[j * stride_col_y + kby], roff[i] + kbx, kqs);
+            for (int i = 0; i < RPB; ++i) {
+#pragma unroll
+                for (int l = 0; l < nwarps - 1; ++l) tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
+                if (threadIdx.x == i && row0 + i < nrows && c0 + j < ntok) dst[(int64_t) (c0 + j) * stride_col_dst + i] = tmp[j][i];
+            }
         }
     }
+}
 
-    __shared__ float tmp_shared[nwarps - 1 > 0 ? nwarps - 1 : 1][NC][RPB][warp_size];
-    if (threadIdx.y > 0) {
+// wide (prefill) k_mmvq: the same per-thread k-loop and the same reduction per (column, row) (warp 0's partial, then
+// warps 1..3's in order, then the xor butterfly), but every warp's partial goes to shared memory and the four warps
+// reduce different (column, row) pairs (k_mmvq leaves three warps waiting at the barrier); more blocks per SM
+template <ggml_type type, int NC, int RPB, int MINB>
+__launch_bounds__(nwarps_for(type) * 32, MINB) __global__
+void k_mmvq_w(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y, int ntok) {
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = vdr_for(type);
+    constexpr int nwarps = nwarps_for(type);
+    static_assert(nwarps == 4, "wide: llama's 4-warp layout");
+    constexpr int warp_size = 32;
+    constexpr vec_dot_t vec_dot_q_cuda = vec_dot_for(type);
+    const int bx = (int) blockIdx.x;
+    const void* vx = sg.w[0];
+    float* dst = sg.y[0];
+    int nrows = sg.nrows[0], b = bx;
+#pragma unroll
+    for (int i = 1; i < 4; ++i)
+        if (i < sg.n && bx >= sg.blk_end[i - 1]) { vx = sg.w[i]; dst = sg.y[i]; nrows = sg.nrows[i]; b = bx - sg.blk_end[i - 1]; }
+    const int stride_col_dst = nrows;
+    const int tid = warp_size * threadIdx.y + threadIdx.x;
+    const int row0 = RPB * b;
+    const int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter = vdr * nwarps * warp_size / qi;
+    int roff[RPB];
+#pragma unroll
+    for (int i = 0; i < RPB; ++i) roff[i] = min(row0 + i, nrows - 1) * stride_row_x;
+    __shared__ float sh[nwarps][NC][RPB][warp_size];
+    dst += row0;
+    for (int c0 = 0; c0 < ntok; c0 += NC) {
+        int cy[NC];
+#pragma unroll
+        for (int j = 0; j < NC; ++j) cy[j] = min(c0 + j, ntok - 1) * stride_col_y;
+        float tmp[NC][RPB] = {{0.0f}};
+        for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk / QK8_1);
+            const int kqs = vdr * (tid % (qi / vdr));
+#pragma unroll
+            for (int j = 0; j < NC; ++j)
+#pragma unroll
+                for (int i = 0; i < RPB; ++i) tmp[j][i] += vec_dot_q_cuda(vx, &vy[cy[j] + kby], roff[i] + kbx, kqs);
+        }
+        if (c0 > 0) __syncthreads();
 #pragma unroll
         for (int j = 0; j < NC; ++j)
 #pragma unroll
-            for (int i = 0; i < RPB; ++i) tmp_shared[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) return;
-
-    dst += row0;
+            for (int i = 0; i < RPB; ++i) sh[threadIdx.y][j][i][threadIdx.x] = tmp[j][i];
+        __syncthreads();
 #pragma unroll
-    for (int j = 0; j < NC; ++j) {
+        for (int p0 = 0; p0 < NC * RPB; p0 += nwarps) {
+            const int p = p0 + threadIdx.y;
+            if (p < NC * RPB) {
+                const int j = p / RPB, i = p % RPB;
+                float v = sh[0][j][i][threadIdx.x];
 #pragma unroll
-        for (int i = 0; i < RPB; ++i) {
-#pragma unroll
-            for (int l = 0; l < nwarps - 1; ++l) tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
-            tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
-            if (threadIdx.x == i && row0 + i < nrows) dst[j * stride_col_dst + i] = tmp[j][i];
+                for (int l = 1; l < nwarps; ++l) v += sh[l][j][i][threadIdx.x];
+                v = warp_reduce_sum<warp_size>(v);
+                if (threadIdx.x == i && row0 + i < nrows && c0 + j < ntok) dst[(int64_t) (c0 + j) * stride_col_dst + i] = v;
+            }
         }
     }
 }
@@ -183,7 +253,8 @@ __device__ __forceinline__ float add_ftz(float a, float b) { float r; asm("add.f
 
 template <ggml_type type, int NC, int WPR, int RW>
 __launch_bounds__(128, 1) __global__
-void k_mmvq_narrow(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y) {
+void k_mmvq_narrow(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x, int stride_row_x, int stride_col_y,
+                   int ntok) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = vdr_for(type);
@@ -208,51 +279,70 @@ void k_mmvq_narrow(const Segs sg, const block_q8_1* __restrict__ vy, int ncols_x
     const int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps * warp_size / qi;
 
-    float tmp[NC][RW] = {{0.0f}};
     int roff[RW];
 #pragma unroll
     for (int i = 0; i < RW; ++i) roff[i] = min(row0 + i, nrows - 1) * stride_row_x;
-    for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk / QK8_1);
-        const int kqs = vdr * (tid % (qi / vdr));
+    __shared__ float sh[GROUPS][NC][RW][warp_size];
+    for (int c0 = 0; c0 < ntok; c0 += NC) {   // wide: column tiles, as k_mmvq
+        int cy[NC];
 #pragma unroll
-        for (int j = 0; j < NC; ++j)
-#pragma unroll
-            for (int i = 0; i < RW; ++i) tmp[j][i] += vec_dot_q_cuda(vx, &vy[j * stride_col_y + kby], roff[i] + kbx, kqs);
-    }
-    if constexpr (WPR == 2) {
-        __shared__ float sh[GROUPS][NC][RW][warp_size];
-        if (threadIdx.y % 2)
+        for (int j = 0; j < NC; ++j) cy[j] = min(c0 + j, ntok - 1) * stride_col_y;
+        float tmp[NC][RW] = {{0.0f}};
+        for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk / QK8_1);
+            const int kqs = vdr * (tid % (qi / vdr));
 #pragma unroll
             for (int j = 0; j < NC; ++j)
 #pragma unroll
-                for (int i = 0; i < RW; ++i) sh[grp][j][i][threadIdx.x] = tmp[j][i];
-        __syncthreads();
-        if (threadIdx.y % 2) return;
+                for (int i = 0; i < RW; ++i) tmp[j][i] += vec_dot_q_cuda(vx, &vy[cy[j] + kby], roff[i] + kbx, kqs);
+        }
+        bool active = true;
+        if constexpr (WPR == 2) {
+            if (c0 > 0) __syncthreads();
+            if (threadIdx.y % 2)
+#pragma unroll
+                for (int j = 0; j < NC; ++j)
+#pragma unroll
+                    for (int i = 0; i < RW; ++i) sh[grp][j][i][threadIdx.x] = tmp[j][i];
+            __syncthreads();
+            active = threadIdx.y % 2 == 0;
+            if (active)
+#pragma unroll
+                for (int j = 0; j < NC; ++j)
+#pragma unroll
+                    for (int i = 0; i < RW; ++i) tmp[j][i] = add_ftz(tmp[j][i], sh[grp][j][i][threadIdx.x]);
+        }
+        if (!active) continue;
 #pragma unroll
         for (int j = 0; j < NC; ++j)
 #pragma unroll
-            for (int i = 0; i < RW; ++i) tmp[j][i] = add_ftz(tmp[j][i], sh[grp][j][i][threadIdx.x]);
+            for (int i = 0; i < RW; ++i) {
+                const float v = warp_reduce_sum<warp_size>(add_ftz(tmp[j][i], 0.0f));
+                if (threadIdx.x == 0 && row0 + i < nrows && c0 + j < ntok) dst[(int64_t) (c0 + j) * stride_col_dst + row0 + i] = v;
+            }
     }
-#pragma unroll
-    for (int j = 0; j < NC; ++j)
-#pragma unroll
-        for (int i = 0; i < RW; ++i) {
-            const float v = warp_reduce_sum<warp_size>(add_ftz(tmp[j][i], 0.0f));
-            if (threadIdx.x == 0 && row0 + i < nrows) dst[j * stride_col_dst + row0 + i] = v;
-        }
 }
 
 template <ggml_type type, int NC, int RPB>
-void launch_r(const Segs& sg, int64_t ncols, int stride_row, const void* yq, cudaStream_t s) {
+void launch_r(const Segs& sg, int64_t ncols, int stride_row, const void* yq, int ntok, cudaStream_t s) {
+    static const int wk = std::getenv("RUBY_WIDE_K") ? std::atoi(std::getenv("RUBY_WIDE_K")) : 3;   // 0: k_mmvq; else MINB
+    if constexpr (NC >= 4) if (ntok > NC && wk > 0) {
+        const dim3 g((unsigned) sg.blk_end[sg.n - 1]), bl(32, nwarps_for(type));
+        const block_q8_1* y = (const block_q8_1*) yq;
+        const int scy = (int) (ncols / QK8_1);
+        if (wk == 2) k_mmvq_w<type, NC, RPB, 2><<<g, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
+        else if (wk == 4) k_mmvq_w<type, NC, RPB, 4><<<g, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
+        else k_mmvq_w<type, NC, RPB, 3><<<g, bl, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
+        return;
+    }
     k_mmvq<type, NC, RPB><<<(unsigned) sg.blk_end[sg.n - 1], dim3(32, nwarps_for(type)), 0, s>>>(
-        sg, (const block_q8_1*) yq, (int) ncols, stride_row, (int) (ncols / QK8_1));
+        sg, (const block_q8_1*) yq, (int) ncols, stride_row, (int) (ncols / QK8_1), ntok);
 }
 int g_narrow_rw = std::getenv("RUBY_MMVQ_NRW") ? std::atoi(std::getenv("RUBY_MMVQ_NRW")) : 4;   // rows per warp (1, 2, 4)
 bool g_narrow = !std::getenv("RUBY_MMVQ_NARROW") || std::atoi(std::getenv("RUBY_MMVQ_NARROW")) != 0;
 
 template <ggml_type type, int NC>
-void launch(Segs sg, int64_t ncols, size_t row_bytes, const void* yq, int rpb, cudaStream_t s) {
+void launch(Segs sg, int64_t ncols, size_t row_bytes, const void* yq, int rpb, int ntok, cudaStream_t s) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = vdr_for(type);
     const int64_t threads = ncols / qk * (qi / vdr);   // llama's busy threads per row
     if (g_narrow && nwarps_for(type) == 4 && threads <= 64 && g_rpb_override < 0) {
@@ -272,7 +362,7 @@ void launch(Segs sg, int64_t ncols, size_t row_bytes, const void* yq, int rpb, c
         const dim3 grid((unsigned) acc), block(32, 4);
         const block_q8_1* y = (const block_q8_1*) yq;
         const int scy = (int) (ncols / QK8_1);
-#define NARROW(W_, R_) if (wpr == W_ && rw == R_) k_mmvq_narrow<type, NC, W_, R_><<<grid, block, 0, s>>>(sg, y, (int) ncols, stride_row, scy);
+#define NARROW(W_, R_) if (wpr == W_ && rw == R_) k_mmvq_narrow<type, NC, W_, R_><<<grid, block, 0, s>>>(sg, y, (int) ncols, stride_row, scy, ntok);
         NARROW(1, 1) NARROW(1, 2) NARROW(1, 4) NARROW(2, 1) NARROW(2, 2) NARROW(2, 4)
 #undef NARROW
         check("mmvq_narrow");
@@ -291,10 +381,10 @@ void launch(Segs sg, int64_t ncols, size_t row_bytes, const void* yq, int rpb, c
             if (FILE* f = std::fopen(log, "a")) { std::fprintf(f, "%s\n", line); std::fclose(f); }
     }
     switch (rpb) {
-        case 1: launch_r<type, NC, 1>(sg, ncols, stride_row, yq, s); break;
-        case 2: launch_r<type, NC, 2>(sg, ncols, stride_row, yq, s); break;
-        case 4: launch_r<type, NC, 4>(sg, ncols, stride_row, yq, s); break;
-        case 8: launch_r<type, NC, 8>(sg, ncols, stride_row, yq, s); break;
+        case 1: launch_r<type, NC, 1>(sg, ncols, stride_row, yq, ntok, s); break;
+        case 2: launch_r<type, NC, 2>(sg, ncols, stride_row, yq, ntok, s); break;
+        case 4: launch_r<type, NC, 4>(sg, ncols, stride_row, yq, ntok, s); break;
+        case 8: launch_r<type, NC, 8>(sg, ncols, stride_row, yq, ntok, s); break;
         default: throw std::runtime_error("mmvq: rows per block 1, 2, 4 or 8");
     }
     check("mmvq");
@@ -305,11 +395,19 @@ void launch_nc(const Segs& sg, int64_t ncols, size_t row_bytes, const void* yq, 
     for (int i = 0; i < sg.n; ++i) rows += sg.nrows[i];
     const int rpb = rpb_for(type, ncols, rows);
     switch (nt) {
-        case 1: launch<type, 1>(sg, ncols, row_bytes, yq, rpb, s); break;
-        case 2: launch<type, 2>(sg, ncols, row_bytes, yq, rpb, s); break;
-        case 3: launch<type, 3>(sg, ncols, row_bytes, yq, rpb, s); break;
-        case 4: launch<type, 4>(sg, ncols, row_bytes, yq, rpb, s); break;
-        default: throw std::runtime_error("mmvq: 1..4 columns");
+        case 1: launch<type, 1>(sg, ncols, row_bytes, yq, rpb, 1, s); break;
+        case 2: launch<type, 2>(sg, ncols, row_bytes, yq, rpb, 2, s); break;
+        case 3: launch<type, 3>(sg, ncols, row_bytes, yq, rpb, 3, s); break;
+        case 4: launch<type, 4>(sg, ncols, row_bytes, yq, rpb, 4, s); break;
+        default: {   // wide: tiles of NC columns in one launch (RUBY_WIDE_NC 4 or 8, RUBY_WIDE_RPB rows per block)
+            if (nt < 1) throw std::runtime_error("mmvq: no columns");
+            static const int wnc = std::getenv("RUBY_WIDE_NC") ? std::atoi(std::getenv("RUBY_WIDE_NC")) : 8;
+            static const int wrpb = std::getenv("RUBY_WIDE_RPB") ? std::atoi(std::getenv("RUBY_WIDE_RPB")) : 0;
+            const int r = wrpb > 0 ? wrpb : rpb;
+            if (wnc == 8) launch<type, 8>(sg, ncols, row_bytes, yq, r, nt, s);
+            else launch<type, 4>(sg, ncols, row_bytes, yq, r, nt, s);
+            break;
+        }
     }
 }
 

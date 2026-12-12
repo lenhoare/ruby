@@ -31,6 +31,8 @@
 #include "kernels/mmv.hpp"
 #include "kernels/mmvq.hpp"
 #include "kernels/mmvk.hpp"
+#include "kernels/tgemm.hpp"
+#include "kernels/mmq_port.hpp"
 #include "kernels/ops.hpp"
 
 namespace ruby {
@@ -58,7 +60,7 @@ struct Arena {
     ~Arena() { if (base) cudaFree(base); }
     void* raw(size_t bytes) {
         const size_t b = al(bytes);
-        if (at + b > cap) throw std::runtime_error("engine: arena exhausted");
+        if (at + b > cap) { std::fprintf(stderr, "arena: %zu + %zu > %zu\n", at, b, cap); throw std::runtime_error("engine: arena exhausted"); }
         void* p = base + at;
         at += b;
         return p;
@@ -98,6 +100,50 @@ struct Engine::Impl {
     // already quantized this round: several mat-vecs read the same x (arena buffers are written once a round)
     std::map<std::pair<const float*, int64_t>, const float*> q81c, q8kc;
     std::map<std::pair<const float*, int64_t>, const void*> q81b;   // Q8_1 block images (mmvq)
+    std::map<std::pair<const float*, int64_t>, std::pair<const void*, const float*>> tgc;   // fp16 images (tgemm)
+    // wide prefill on tensor cores (RUBY_TC=0: the exact mat-vecs): quantized weights, >= tc_min columns
+    bool tc = false, tc_exp = false, tc_mmq = false;   // (RUBY_TC bits: 1 dense, 2 experts, 4 llama.cpp's MMQ where it has the type)
+    std::map<const void*, const void* const*> mmq_tab;   // a dense weight's one-entry device pointer table
+    const void* const* mmq_tab_of(const void* w) {
+        auto it = mmq_tab.find(w);
+        if (it != mmq_tab.end()) return it->second;
+        const void** d = keep<const void*>(1);
+        ck(cudaMemcpy((void*) d, &w, sizeof(void*), cudaMemcpyHostToDevice), "mmq table");
+        return mmq_tab[w] = d;
+    }
+    // y[c][nrows] via MMQ: dense (off null) or experts (jobs' CSR, activation row job / x_div)
+    void mmq_mm(int type, const void* const* tab, int ts, int64_t nrows, int64_t K, size_t rb, const float* x, const int* off,
+                const int* jobs, int nexp, int ncols, int x_div, float* y, float* y2 = nullptr) {
+        const int J = k::mmq_pick_J(type, nrows, off ? (ncols + nexp - 1) / nexp * 3 / 2 : ncols);
+        void* yq = A.raw(k::mmq_y_bytes(ncols, K));
+        void* sc = A.raw(k::mmq_scratch_bytes(ncols, off ? nexp : 1));
+        k::MmqCall c;
+        c.tab = tab; c.ts = ts; c.nrows = nrows; c.row_bytes = rb; c.dst = y; c.dst2 = y2;
+        if (!off && nrows <= 1024) {   // few row tiles: split K (partials summed)
+            c.split_max = 8;
+            c.split_tmp = A.f((int64_t) c.split_max * ncols * nrows);
+        }
+        k::mmq_prepare(type, x, K, off, jobs, off ? nexp : 1, ncols, x_div, J, yq, sc, c, st);
+        k::mmq_run(type, J, c, st);
+    }
+    static constexpr int tc_min = 16;
+    std::pair<const void*, const float*> tg_img(const float* x, int64_t K, int nt) {
+        const auto key = std::make_pair(x, K * nt);
+        auto it = tgc.find(key);
+        if (it == tgc.end()) {
+            void* h = A.raw(k::tgemm_act_bytes(nt, K));
+            float* sc = A.f(nt);
+            k::tgemm_prep(x, nt, K, h, sc, st);
+            it = tgc.emplace(key, std::make_pair((const void*) h, (const float*) sc)).first;
+        }
+        return it->second;
+    }
+    bool tc_ok(const GTensor& t, int nt) const {
+        const int type = (int) t.type;
+        return tc && nt >= tc_min && t.ne[0] % k::tgemm_k_align() == 0 &&
+               (k::mmvq_supported(type) || k::uses_q8_1(type) || t.type == GType::BF16 || t.type == GType::F16) &&
+               k::tgemm_supported(type);
+    }
     std::map<std::pair<const float*, int64_t>, const int8_t*> q8kic;   // Q8_K integer images (mmvk)
     bool mmvk_shared = !std::getenv("RUBY_MMVK_SHARED") || std::atoi(std::getenv("RUBY_MMVK_SHARED")) != 0;
     bool post_norm = std::getenv("RUBY_POSTNORM") && std::atoi(std::getenv("RUBY_POSTNORM")) != 0;   // neutral: hc x R blocks only
@@ -113,7 +159,7 @@ struct Engine::Impl {
         q81b[std::make_pair(y, n)] = q;
         return q;
     }
-    void reset() { A.at = 0; q81c.clear(); q8kc.clear(); q81b.clear(); q8kic.clear(); }
+    void reset() { A.at = 0; q81c.clear(); q8kc.clear(); q81b.clear(); tgc.clear(); q8kic.clear(); }
     // state
     std::map<int, float*> S, conv, logk, logd, logg, convlog;
     std::map<int, uint16_t*> K, V;   // the fp16 KV cache
@@ -272,6 +318,15 @@ struct Engine::Impl {
                              (long long) nrows, nt);
         }
         const float* xin = x;
+        if (tc_ok(t, nt) && tc_mmq && k::mmq_supported(type)) {
+            mmq_mm(type, mmq_tab_of(wd), 1, nrows, nc, row_bytes(t), x, nullptr, nullptr, 1, nt, 1, y);
+            return;
+        }
+        if (tc_ok(t, nt)) {
+            const auto im = tg_img(x, nc, nt);
+            k::tgemm(type, wd, nrows, nc, row_bytes(t), im.first, im.second, nt, y, st);
+            return;
+        }
         if (k::mmvq_supported(type)) {   // llama.cpp's mmvq: int8 Q8_1 blocks, per column bit-identical to it
             const auto key = std::make_pair(x, nc * nt);
             auto it = q81b.find(key);
@@ -280,9 +335,7 @@ struct Engine::Impl {
                 k::act_q8_1_blocks(x, q, nc * nt, st);
                 it = q81b.emplace(key, q).first;
             }
-            for (int t0 = 0; t0 < nt; t0 += k::kMaxTok)
-                k::mmvq(type, wd, nrows, nc, row_bytes(t), (const char*) it->second + k::q8_1_blocks_bytes(nc) * t0,
-                        y + t0 * nrows, std::min(k::kMaxTok, nt - t0), st);
+            k::mmvq(type, wd, nrows, nc, row_bytes(t), it->second, y, nt, st);   // (wide: column tiles in one launch)
             return;
         }
         if (k::uses_q8_1(type)) {
@@ -295,8 +348,7 @@ struct Engine::Impl {
             }
             xin = it->second;
         }
-        for (int t0 = 0; t0 < nt; t0 += k::kMaxTok)
-            k::mmv(type, wd, nrows, nc, row_bytes(t), xin + t0 * nc, y + t0 * nrows, std::min(k::kMaxTok, nt - t0), st);
+        k::mmv(type, wd, nrows, nc, row_bytes(t), xin, y, nt, st);
     }
     void mv(const W& w, const float* x, float* y, int nt) { mvt(*w.t, w.dev, w.t->nrows(), x, y, nt); }
     // two mat-vecs on the same x: one launch when the weights share type, width and row layout (each row's
@@ -312,6 +364,7 @@ struct Engine::Impl {
         }
         const int64_t nc = a.t->ne[0], na = a.t->nrows(), nb = b.t->nrows();
         const bool same = b.type() == a.type() && b.t->ne[0] == nc && row_bytes(*b.t) == row_bytes(*a.t);
+        if (tc_ok(*a.t, nt) || tc_ok(*b.t, nt)) { mv(a, x, ya, nt); mv(b, x, yb, nt); return; }
         if (same && k::mmvq_supported(type)) {
             const auto key = std::make_pair(x, nc * nt);
             auto it = q81b.find(key);
@@ -320,19 +373,14 @@ struct Engine::Impl {
                 k::act_q8_1_blocks(x, q, nc * nt, st);
                 it = q81b.emplace(key, q).first;
             }
-            for (int t0 = 0; t0 < nt; t0 += k::kMaxTok) {
-                const void* w[2] = {a.dev, b.dev};
-                const int64_t n[2] = {na, nb};
-                float* y[2] = {ya + t0 * na, yb + t0 * nb};
-                k::mmvq_multi(type, 2, w, n, y, nc, row_bytes(*a.t), (const char*) it->second + k::q8_1_blocks_bytes(nc) * t0,
-                              std::min(k::kMaxTok, nt - t0), st);
-            }
+            const void* w[2] = {a.dev, b.dev};
+            const int64_t n[2] = {na, nb};
+            float* y[2] = {ya, yb};
+            k::mmvq_multi(type, 2, w, n, y, nc, row_bytes(*a.t), it->second, nt, st);
             return;
         }
         if (same && !k::uses_q8_1(type)) {
-            for (int t0 = 0; t0 < nt; t0 += k::kMaxTok)
-                k::mmv2(type, a.dev, na, ya + t0 * na, b.dev, nb, yb + t0 * nb, nc, row_bytes(*a.t), x + t0 * nc,
-                        std::min(k::kMaxTok, nt - t0), st);
+            k::mmv2(type, a.dev, na, ya, b.dev, nb, yb, nc, row_bytes(*a.t), x, nt, st);
             return;
         }
         mv(a, x, ya, nt);
@@ -363,7 +411,7 @@ struct Engine::Impl {
         return mixed;
     }
 
-    float* gdn(int il, const float* x, int R) {
+    float* gdn(int il, const float* x, int R, int G = 0) {   // G > 0: wide prefill, groups of G
         const Layer& L = m.layers()[il];
         const int ne = hp.n_embd, kd = hp.key_dim(), vd = hp.value_dim(), cd = hp.conv_dim(), Hv = hp.ssm_v_heads,
                   Hk = hp.ssm_k_heads, Dh = hp.ssm_state;
@@ -373,10 +421,22 @@ struct Engine::Impl {
         float* ba = A.f((int64_t) R * 2 * Hv);
         mv(L.beta_alpha, x, ba, R);
         float* cs = A.f((int64_t) R * cd);
-        k::conv_window_silu(S_conv(il), convlog[il], d_commit, qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, st);
         float* ov = A.f((int64_t) R * vd);   // the q/k norms and the gates are made inside
-        k::gdn_window_fused(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv,
-                            Hk, Dh, R, hp.eps / Dh, 1.0f / std::sqrt((float) Dh), st);
+        if (G > 0) {
+            k::conv_chunk_silu(S_conv(il), convlog[il], d_commit, qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, G, st);
+            static const bool tcg = !std::getenv("RUBY_TC_GDN") || std::atoi(std::getenv("RUBY_TC_GDN")) != 0;
+            if (tc && tcg && Dh == 128)   // wide prefill: the chunkwise form
+                k::gdn_chunked(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv, Hk,
+                               Dh, R, G, hp.eps / Dh, 1.0f / std::sqrt((float) Dh),
+                               A.raw(k::gdn_chunked_scratch(R, Hv, Hk, Dh)), st);
+            else
+            k::gdn_chunk_fused(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv,
+                               Hk, Dh, R, G, hp.eps / Dh, 1.0f / std::sqrt((float) Dh), st);
+        } else {
+            k::conv_window_silu(S_conv(il), convlog[il], d_commit, qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, st);
+            k::gdn_window_fused(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv,
+                                Hk, Dh, R, hp.eps / Dh, 1.0f / std::sqrt((float) Dh), st);
+        }
         float* fin = A.f((int64_t) R * vd);
         k::gated_norm(ov, f(L.ssm_norm), qkvz + cd, nq, Hv, fin, Dh, Hv * R, hp.eps, st, q81_for(fin, (int64_t) R * vd));
         float* out = A.f((int64_t) R * ne);
@@ -385,7 +445,7 @@ struct Engine::Impl {
     }
     float* S_conv(int il) { return conv[il]; }
 
-    float* attn(int il, const float* x, int R, const int* posarr) {
+    float* attn(int il, const float* x, int R, const int* posarr, int sub = 0) {   // sub: the indexer and attention in row groups
         const Layer& L = m.layers()[il];
         const int H = hp.n_head, Hkv = hp.n_head_kv, Dh = hp.head_dim, ne = hp.n_embd;
         const int64_t qn_ = (int64_t) H * Dh, kv = (int64_t) Hkv * Dh;
@@ -402,28 +462,53 @@ struct Engine::Impl {
         k::rope_neox_rows(kn, kv, Hkv, Dh, hp.rope_dims, posarr, hp.rope_base, R, st);
         k::kv_store_rows_h(kn, K[il], posarr, kv, R, st);
         k::kv_store_rows_h(vr, V[il], posarr, kv, R, st);
+        const int sb = sub > 0 ? sub : R;
+        // wide prefill on tensor cores: the selection per pass's rows as before, attention over all R rows at once
+        static const bool tca_env = !std::getenv("RUBY_TC_ATTN") || std::atoi(std::getenv("RUBY_TC_ATTN")) != 0;
+        const bool tca = tc && tca_env && sub > 0 && Dh == 256 && H == 8 * Hkv;
+        const int sbr = tca ? R : sb;   // rows the selection arrays hold
         k::QsaSel qs;
+        float *kri = nullptr, *qi = nullptr, *qtmp = nullptr, *qsc = nullptr;
+        int* qip = nullptr;
+        const int Di = hp.idx_dim, Hi = hp.idx_heads;
         if (qsa(il)) {   // the indexer: keys stored and pooled, the selection of rows past the budget
-            const int Di = hp.idx_dim, Hi = hp.idx_heads;
-            float *kri = A.f((int64_t) R * Di), *qi = A.f((int64_t) R * Hi * Di);
+            kri = A.f((int64_t) R * Di);
+            qi = A.f((int64_t) R * Hi * Di);
             mv2(L.idx_k, kri, L.idx_q, qi, x, R);
             qs.kpool = qsa_kp;
             qs.top = hp.idx_top_k / qsa_kp;
             if (const char* e = std::getenv("RUBY_QSA_TOP")) qs.top = std::atoi(e);   // (experiments: pools kept)
             qs.stride = o.max_ctx / qsa_kp + 1;
-            uint8_t* sel = (uint8_t*) A.raw((size_t) R * qs.stride);
+            uint8_t* sel = (uint8_t*) A.raw((size_t) sbr * qs.stride);
             qs.sel = sel;
             static const bool gather = !std::getenv("RUBY_QSA_GATHER") || std::atoi(std::getenv("RUBY_QSA_GATHER")) != 0;
             if (gather) {   // attention over the listed pools' cells only
                 qs.lcap = k::qsa_list_cap(qs.top, qs.stride);
-                qs.list = A.i((int64_t) R * qs.lcap);
-                qs.ucnt = A.i(R);
+                qs.list = A.i((int64_t) sbr * qs.lcap);
+                qs.ucnt = A.i(sbr);
             }
-            k::qsa_select_rows(kri, qi, KR[il], KP[il], f(L.idx_k_norm), f(L.idx_q_norm), posarr, R, Hi, Di, hp.rope_dims,
-                               hp.rope_base, hp.eps, A.f((int64_t) R * Di), A.i(R), A.f((int64_t) R * qs.stride), qs, st);
+            qtmp = A.f((int64_t) sbr * Di);
+            qip = A.i(sbr);
+            qsc = A.f((int64_t) sbr * qs.stride);
         }
         float* ov = A.f(R * qn_);
-        k::attention_rows_h(qn, K[il], V[il], ov, posarr, o.max_ctx, H, Hkv, Dh, 1.0f / std::sqrt((float) Dh), R, st, 8, qs);
+        if (tca) {
+            // (a row scores only the pools complete at its position: one selection over the chunk = the per-pass ones)
+            static const bool tcq = !std::getenv("RUBY_TC_QSA") || std::atoi(std::getenv("RUBY_TC_QSA")) != 0;
+            if (qs.sel)
+                k::qsa_select_rows(kri, qi, KR[il], KP[il], f(L.idx_k_norm), f(L.idx_q_norm), posarr, R, Hi, Di,
+                                   hp.rope_dims, hp.rope_base, hp.eps, qtmp, qip, qsc, qs, st, tcq);
+            k::attention_prefill_h(qn, K[il], V[il], ov, posarr, H, Hkv, Dh, 1.0f / std::sqrt((float) Dh), R, st, qs);
+        } else
+        for (int b = 0; b < R; b += sb) {   // (one group unless wide: then each the rows of a replaced pass)
+            const int n = std::min(sb, R - b);
+            if (qs.sel)
+                k::qsa_select_rows(kri + (int64_t) b * Di, qi + (int64_t) b * Hi * Di, KR[il], KP[il], f(L.idx_k_norm),
+                                   f(L.idx_q_norm), posarr + b, n, Hi, Di, hp.rope_dims, hp.rope_base, hp.eps, qtmp, qip,
+                                   qsc, qs, st);
+            k::attention_rows_h(qn + (int64_t) b * qn_, K[il], V[il], ov + (int64_t) b * qn_, posarr + b, o.max_ctx, H,
+                                Hkv, Dh, 1.0f / std::sqrt((float) Dh), n, st, 8, qs);
+        }
         float* go = A.f(R * qn_);
         k::sigmoid_mul(ov, g, go, R * qn_, st, q81_for(go, R * qn_));
         float* out = A.f((int64_t) R * ne);
@@ -571,13 +656,658 @@ struct Engine::Impl {
         return out;
     }
 
+    // ---- wide prefill (M5.2): a chunk of many prompt tokens per pass, each result bit-identical to the W-token passes
+    // it replaces (the same per-column mat-vec arithmetic in column tiles, the recurrent kernels in groups of W with
+    // their commits, the indexer and attention in W-row groups); every routed expert on the GPU (resident slots, the
+    // rest read from pinned host memory)
+    struct WideBuf { char* base = nullptr; size_t cap = 0; int rmax = 0; } wb;
+    float *wide_x0 = nullptr, *wide_x1 = nullptr, *wide_h = nullptr, *wide_mtp_out = nullptr;
+    int* wide_pos = nullptr;
+    char* wide_ple_h = nullptr;   // pinned: the chunk's PLE rows
+    std::vector<const void**> wide_tab;   // per layer (and MTP) [3][n_expert] device pointers, set per chunk
+    std::vector<const void*> wide_tab_h;
+    std::vector<int*> wide_ids;   // per layer: the last chunk's routing [rmax * kx] (the cache's seed)
+    int wide_last_R = 0;
+    int* wide_last_ids = nullptr;   // the last moe_wide's routing (arena)
+    int wide_ffn_rows = 0;
+    float* moe_wide(int il, const float* x, int R) {
+        const Layer& L = m.layers()[il];
+        const int ne = hp.n_embd, nexp = hp.n_expert, kx = hp.n_expert_used, ff = hp.n_ff_exp, fs = hp.n_ff_shexp;
+        const int nj = R * kx;
+        float* lg = A.f((int64_t) R * nexp);
+        float* sgl = A.f(R);
+        mv2(L.gate_inp, lg, L.gate_inp_shexp, sgl, x, R);
+        int* ids = A.i(nj);
+        wide_last_ids = ids;
+        float* wts = A.f(nj);
+        k::router_topk_rows(lg, nexp, kx, ids, wts, R, st);
+        float *sg = A.f((int64_t) R * fs), *su = A.f((int64_t) R * fs), *sh = A.f((int64_t) R * fs), *sd = A.f((int64_t) R * ne);
+        mv2(L.gate_shexp, sg, L.up_shexp, su, x, R);
+        if (void* q = q81_for(sh, (int64_t) R * fs)) k::swiglu_q81(sg, su, sh, (int64_t) R * fs, q, st);
+        else k::swiglu(sg, su, sh, (int64_t) R * fs, st);
+        mv(L.down_shexp, sh, sd, R);
+        int *off = A.i(nexp + 1), *jobs = A.i(nj);
+        k::expert_csr(ids, nj, nexp, off, jobs, st);
+        const void* const* tg_ = wide_tab[il];   // [n_expert][3]
+        const void* const* tu_ = tg_ + 1;
+        const void* const* td_ = tg_ + 2;
+        static const int dbg = std::getenv("RUBY_WDBG") ? std::atoi(std::getenv("RUBY_WDBG")) : 0;
+        const GTensor &tg = *L.gate_exps.t, &tu = *L.up_exps.t, &td = *L.down_exps.t;
+        if (!k::mmvk_supported((int) tg.type) || !k::mmvk_supported((int) tu.type) || !k::mmvk_supported((int) td.type))
+            throw std::runtime_error("engine: wide prefill needs mmvk expert types");
+        if (tc && tc_exp && tc_mmq && R >= tc_min && k::mmq_supported((int) tg.type) && k::mmq_supported((int) tu.type) &&
+            k::mmq_supported((int) td.type)) {   // llama.cpp's MMQ: int8 tensor cores, float SwiGLU
+            // one buffer: g and u, then the down output over them (SwiGLU has read them by then)
+            float* gud = A.f((int64_t) nj * std::max(2 * ff, ne));
+            float *g = gud, *u = gud + (int64_t) nj * ff;
+            static const bool gu_fuse = !std::getenv("RUBY_MMQ_GU") || std::atoi(std::getenv("RUBY_MMQ_GU")) != 0;
+            if (gu_fuse && tg.type == tu.type && row_bytes(tg) == row_bytes(tu))   // one grid, one activation image
+                mmq_mm((int) tg.type, tg_, 3, ff, ne, row_bytes(tg), x, off, jobs, nexp, nj, kx, g, u);
+            else {
+                mmq_mm((int) tg.type, tg_, 3, ff, ne, row_bytes(tg), x, off, jobs, nexp, nj, kx, g);
+                mmq_mm((int) tu.type, tu_, 3, ff, ne, row_bytes(tu), x, off, jobs, nexp, nj, kx, u);
+            }
+            float* h = A.f((int64_t) nj * ff);
+            k::swiglu(g, u, h, (int64_t) nj * ff, st);
+            float* dn = gud;   // (the down GEMM reads h's Q8_1 image: g and u are dead)
+            mmq_mm((int) td.type, td_, 3, ne, ff, row_bytes(td), h, off, jobs, nexp, nj, 1, dn);
+            int* cpu0 = A.i(nj);
+            ck(cudaMemsetAsync(cpu0, 0, (size_t) nj * 4, st), "wide cpu flags");
+            float* out = A.f((int64_t) R * ne);
+            k::moe_combine_logit(dn, nullptr, cpu0, wts, sd, sgl, out, R, kx, ne, st);
+            return out;
+        }
+        if (tc && tc_exp && R >= tc_min && k::tgemm_supported((int) tg.type) && k::tgemm_supported((int) tu.type) &&
+            k::tgemm_supported((int) td.type)) {   // tensor cores: fp16 tiles, float SwiGLU
+            const auto xi = tg_img(x, ne, R);
+            float *g = A.f((int64_t) nj * ff), *u = A.f((int64_t) nj * ff), *h = A.f((int64_t) nj * ff);
+            k::tgemm_experts((int) tg.type, tg_, 3, off, jobs, nexp, R, ff, ne, row_bytes(tg), xi.first, xi.second, kx, g, st);
+            k::tgemm_experts((int) tu.type, tu_, 3, off, jobs, nexp, R, ff, ne, row_bytes(tu), xi.first, xi.second, kx, u, st);
+            k::swiglu(g, u, h, (int64_t) nj * ff, st);
+            const auto hi = tg_img(h, ff, nj);
+            float* dn = A.f((int64_t) nj * ne);
+            k::tgemm_experts((int) td.type, td_, 3, off, jobs, nexp, R, ne, ff, row_bytes(td), hi.first, hi.second, 1, dn, st);
+            int* cpu0 = A.i(nj);
+            ck(cudaMemsetAsync(cpu0, 0, (size_t) nj * 4, st), "wide cpu flags");
+            float* out = A.f((int64_t) R * ne);
+            k::moe_combine_logit(dn, nullptr, cpu0, wts, sd, sgl, out, R, kx, ne, st);
+            return out;
+        }
+        int8_t* q = (int8_t*) A.raw((size_t) R * ne + (size_t) R * ne / 256 * 4);
+        k::act_q8_K_int(x, q, (float*) (q + (int64_t) R * ne), (int64_t) R * ne, st);
+        const float* qd = (const float*) (q + (int64_t) R * ne);
+        float *g = A.f((int64_t) nj * ff), *u = A.f((int64_t) nj * ff);
+        const void **pg = nullptr, **pu = nullptr, **pd = nullptr;
+        if (dbg & 2) {   // (debug) the per-job kernel
+            pg = A.p(nj); pu = A.p(nj); pd = A.p(nj);
+            k::expert_ptrs(ids, nj, wide_tab[il], pg, pu, pd, A.i(nj), st);
+            k::mmvk_ptrs((int) tg.type, pg, nj, ff, ne, row_bytes(tg), q, qd, kx, g, st);
+            k::mmvk_ptrs((int) tu.type, pu, nj, ff, ne, row_bytes(tu), q, qd, kx, u, st);
+        } else if (tg.type == tu.type && row_bytes(tg) == row_bytes(tu))
+            k::mmvk_wide((int) tg.type, tg_, g, tu_, u, off, jobs, nexp, ff, ne, row_bytes(tg), q, qd, kx, st, 3);
+        else {
+            k::mmvk_wide((int) tg.type, tg_, g, nullptr, nullptr, off, jobs, nexp, ff, ne, row_bytes(tg), q, qd, kx, st, 3);
+            k::mmvk_wide((int) tu.type, tu_, u, nullptr, nullptr, off, jobs, nexp, ff, ne, row_bytes(tu), q, qd, kx, st, 3);
+        }
+        const int64_t nv = (int64_t) nj * ff;
+        int8_t* hq = (int8_t*) A.raw((size_t) nv + (size_t) nv / 256 * 4);
+        k::swiglu_q8_K_int(g, u, nullptr, hq, (float*) (hq + nv), nv, st);
+        float* dn = A.f((int64_t) nj * ne);
+        if (dbg & 2) k::mmvk_ptrs((int) td.type, pd, nj, ne, ff, row_bytes(td), hq, (const float*) (hq + nv), 1, dn, st);
+        else k::mmvk_wide((int) td.type, td_, dn, nullptr, nullptr, off, jobs, nexp, ne, ff, row_bytes(td), hq,
+                          (const float*) (hq + nv), 1, st, 3);
+        int* cpu0 = A.i(nj);
+        ck(cudaMemsetAsync(cpu0, 0, (size_t) nj * 4, st), "wide cpu flags");
+        float* out = A.f((int64_t) R * ne);
+        k::moe_combine_logit(dn, nullptr, cpu0, wts, sd, sgl, out, R, kx, ne, st);
+        return out;
+    }
+    // the buffers for chunks of up to rmax rows (persistent across chunks; arena below them, reset per layer)
+    // the residual's I/O buffers: two in, two out (st_io fills and drains them under the compute), rows for a chunk or
+    // an FFN group (up to wide_io_rows(rmax))
+    static int wide_io_rows(int rmax) { return rmax + rmax / 4; }
+    float* wide_io[4] = {};
+    int wide_mrows = 0;
+    cudaStream_t st_io = nullptr, st_io2 = nullptr;   // the residual in, out
+    std::vector<cudaEvent_t> ev_wr[2];                 // per pipe parity, per segment: its rows written to the host
+    cudaEvent_t ev_io[9] = {};   // in ready[2] (io), in free[2] (st), out ready[2] (st), out free[2] (io), join
+    void wide_alloc(int rmax, size_t arena_bytes) {
+        const int hd = hp.hc_dim(), nh = hp.ple_heads, kx = hp.n_expert_used;
+        if (wb.rmax >= rmax && wb.cap >= arena_bytes) return;
+        if (wb.base) { ck(cudaStreamSynchronize(st), "wide sync"); cudaFree(wb.base); wb = {}; }
+        if (!st_io) {
+            ck(cudaStreamCreateWithFlags(&st_io, cudaStreamNonBlocking), "io stream");
+            ck(cudaStreamCreateWithFlags(&st_io2, cudaStreamNonBlocking), "io stream");
+            for (cudaEvent_t& e : ev_io) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "io event");
+        }
+        const int mrows = wide_io_rows(rmax);
+        const size_t fixed = al((size_t) mrows * hd * 4) * 4 + al((size_t) rmax * hd * 4) + al((size_t) rmax * 4) +
+                             al((size_t) rmax * kx * 4) * hp.n_layer;
+        ck(cudaMalloc(&wb.base, fixed + arena_bytes), "wide prefill buffers");
+        wb.cap = arena_bytes;
+        wb.rmax = rmax;
+        char* p = wb.base;
+        auto take = [&](size_t b) { char* r = p; p += al(b); return r; };
+        for (float*& b : wide_io) b = (float*) take((size_t) mrows * hd * 4);
+        wide_mrows = mrows;
+        wide_x0 = wide_io[0];
+        wide_x1 = wide_io[2];
+        wide_mtp_out = (float*) take((size_t) rmax * hd * 4);
+        wide_pos = (int*) take((size_t) rmax * 4);
+        wide_ids.assign(hp.n_layer, nullptr);
+        for (int il = 0; il < hp.n_layer; ++il) wide_ids[il] = (int*) take((size_t) rmax * kx * 4);
+        wide_arena = p;
+        if (wide_ple_h) cudaFreeHost(wide_ple_h);
+        ck(cudaHostAlloc((void**) &wide_ple_h, (size_t) rmax * nh * ple_prb, 0), "wide PLE rows");
+        if (wide_tab.empty())
+            for (int il = 0; il < hp.n_layer_all; ++il) wide_tab.push_back(keep<const void*>((int64_t) 3 * hp.n_expert));
+    }
+    char* wide_arena = nullptr;
+    // the experts not resident, staged per layer into VRAM once a chunk (copy branch, two buffers: layer l + 2 copied
+    // while layer l + 1 runs); per buffer three regions (gate, up, down), the k-th missing expert at k times its size
+    char* wst[2] = {nullptr, nullptr};
+    size_t wst_cap = 0, wst_u = 0, wst_d = 0;
+    int wst_nb = 2;   // staging buffers: 1 when VRAM is short (layer-major: a layer's copy is ~1% of its compute)
+    bool wide_staged = false;
+    std::vector<std::vector<int>> wide_nr;   // per layer: the experts not resident (ascending)
+    cudaEvent_t ev_st[2] = {}, ev_used[2] = {};
+    double wide_copy_mb = 0;
+    void wide_stage_issue(int il, int b) {   // on st_copy, after ev_used[b]
+        const Layer& L = m.layers()[il];
+        const size_t bg = L.gate_exps.t->nbytes / hp.n_expert, bu = L.up_exps.t->nbytes / hp.n_expert,
+                     bd = L.down_exps.t->nbytes / hp.n_expert;
+        const std::vector<int>& nr = wide_nr[il];
+        for (size_t i = 0; i < nr.size();) {
+            size_t j = i + 1;
+            while (j < nr.size() && nr[j] == nr[j - 1] + 1) ++j;   // a run of consecutive experts: one copy each
+            const size_t n = j - i, e0 = (size_t) nr[i];
+            ck(cudaMemcpyAsync(wst[b] + i * bg, L.gate_exps.host + bg * e0, bg * n, cudaMemcpyHostToDevice, st_copy), "stage g");
+            ck(cudaMemcpyAsync(wst[b] + wst_u + i * bu, L.up_exps.host + bu * e0, bu * n, cudaMemcpyHostToDevice, st_copy), "stage u");
+            ck(cudaMemcpyAsync(wst[b] + wst_d + i * bd, L.down_exps.host + bd * e0, bd * n, cudaMemcpyHostToDevice, st_copy), "stage d");
+            wide_copy_mb += (double) (bg + bu + bd) * n / 1048576.0;
+            i = j;
+        }
+        ck(cudaEventRecord(ev_st[b], st_copy), "stage done");
+    }
+    void wide_free() {
+        if (wb.base) { ck(cudaStreamSynchronize(st), "wide sync"); cudaFree(wb.base); wb = {}; }
+        if (wide_ple_h) { cudaFreeHost(wide_ple_h); wide_ple_h = nullptr; }
+        if (wst[0]) { ck(cudaStreamSynchronize(st_copy), "wide sync"); cudaFree(wst[0]); wst[0] = wst[1] = nullptr; wst_cap = 0; }
+    }
+    // the expert tables for the chunks: resident slots (the policy's), else the pinned host copy; MTP: its own
+    void wide_tables() {
+        const int nexp = hp.n_expert;
+        wide_tab_h.assign((size_t) 3 * nexp, nullptr);
+        static const bool stage_on = !std::getenv("RUBY_WIDE_STAGE") || std::atoi(std::getenv("RUBY_WIDE_STAGE")) != 0;
+        wide_nr.assign(hp.n_layer, {});
+        size_t nmax = 0, bgx = 0, bux = 0, bdx = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            for (int e = 0; e < nexp; ++e)
+                if (policy->slot(il, e) < 0) wide_nr[il].push_back(e);
+            const Layer& L = m.layers()[il];
+            nmax = std::max(nmax, wide_nr[il].size());
+            bgx = std::max(bgx, (size_t) (L.gate_exps.t->nbytes / nexp));
+            bux = std::max(bux, (size_t) (L.up_exps.t->nbytes / nexp));
+            bdx = std::max(bdx, (size_t) (L.down_exps.t->nbytes / nexp));
+        }
+        wide_staged = false;
+        if (stage_on && nmax > 0) {
+            const size_t need = al(nmax * bgx) + al(nmax * bux) + al(nmax * bdx);
+            if (need > wst_cap || (wst[0] && (wst[1] != wst[0]) != (wst_nb == 2))) {
+                if (wst[0]) { ck(cudaStreamSynchronize(st_copy), "wide sync"); cudaFree(wst[0]); wst[0] = wst[1] = nullptr; wst_cap = 0; }
+                if (cudaMalloc(&wst[0], wst_nb * need) == cudaSuccess) {
+                    wst[1] = wst_nb == 2 ? wst[0] + need : wst[0];
+                    wst_cap = need;
+                } else {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "engine: wide prefill reads missing experts from host memory (no VRAM for %.0f MiB staging)\n",
+                                 2.0 * need / 1048576.0);
+                }
+            }
+            if (wst[0]) { wide_staged = true; wst_u = al(nmax * bgx); wst_d = wst_u + al(nmax * bux); }
+            if (!ev_st[0])
+                for (int b = 0; b < 2; ++b) {
+                    ck(cudaEventCreateWithFlags(&ev_st[b], cudaEventDisableTiming), "event");
+                    ck(cudaEventCreateWithFlags(&ev_used[b], cudaEventDisableTiming), "event");
+                }
+        }
+        for (int il = 0; il < hp.n_layer_all; ++il) {
+            for (int e = 0; e < nexp; ++e) {
+                SlotPtr p;
+                if (il >= hp.n_layer) {
+                    const Model::ExpertDev d = m.expert_dev(il, e);
+                    p = {d.gate, d.up, d.down};
+                } else {
+                    const int32_t sl = policy->slot(il, e);
+                    if (sl >= 0) p = slot_ptr[sl];
+                    else if (!wide_staged) p = host_expert(il, e);
+                    else {   // its place in layer il's staging buffer
+                        const Layer& L = m.layers()[il];
+                        const size_t k = std::lower_bound(wide_nr[il].begin(), wide_nr[il].end(), e) - wide_nr[il].begin();
+                        char* b = wst[il % 2];
+                        p = {b + k * (L.gate_exps.t->nbytes / nexp), b + wst_u + k * (L.up_exps.t->nbytes / nexp),
+                             b + wst_d + k * (L.down_exps.t->nbytes / nexp)};
+                    }
+                }
+                wide_tab_h[3 * e] = p.g;
+                wide_tab_h[3 * e + 1] = p.u;
+                wide_tab_h[3 * e + 2] = p.d;
+            }
+            ck(cudaMemcpyAsync(wide_tab[il], wide_tab_h.data(), wide_tab_h.size() * sizeof(void*), cudaMemcpyHostToDevice, st),
+               "wide tables");
+            ck(cudaStreamSynchronize(st), "wide tables");
+        }
+    }
+    // ---- layer-major wide prefill: span tokens from position pb in chunks of R, layer by layer (every chunk through
+    // layer l, then layer l + 1): a layer's missing experts are staged once per prompt. The residual stream of the
+    // span lives in pinned host memory between layers. Chunks run in order within a layer, so the causal KV, the
+    // recurrent states and their commit chain are exactly those of the chunk-major order (and of the W-token passes).
+    float* wide_hres = nullptr;   // pinned [span][hd]
+    int* wide_ids_h = nullptr;    // pinned [n_layer][span][kx]: the prompt's routing (the cache's seed)
+    int* wide_pos_h = nullptr;    // pinned [span]
+    size_t wide_hres_rows = 0;
+    int* wide_posd = nullptr;
+    int wide_posd_n = 0;
+    int wide_span = 0, wide_pb = 0;
+    size_t wide_peak = 0;
+    double wide_ple_ms = 0;
+    void wide_host(int span) {
+        const int hd = hp.hc_dim(), kx = hp.n_expert_used;
+        if ((size_t) span <= wide_hres_rows) return;
+        wide_host_free();
+        ck(cudaHostAlloc((void**) &wide_hres, (size_t) span * hd * 4, 0), "wide residual (pinned host)");
+        ck(cudaHostAlloc((void**) &wide_ids_h, (size_t) hp.n_layer * span * kx * 4, 0), "wide routing (pinned host)");
+        ck(cudaHostAlloc((void**) &wide_pos_h, (size_t) span * 4, 0), "wide positions (pinned host)");
+        wide_hres_rows = (size_t) span;
+    }
+    void wide_host_free() {
+        if (wide_hres) { cudaFreeHost(wide_hres); wide_hres = nullptr; }
+        if (wide_ids_h) { cudaFreeHost(wide_ids_h); wide_ids_h = nullptr; }
+        if (wide_pos_h) { cudaFreeHost(wide_pos_h); wide_pos_h = nullptr; }
+        wide_hres_rows = 0;
+    }
+    // ctx[back + i] = the token at pb + i (-1 before position 0)
+    void wide_prefill(int pb, int span, int R, const std::vector<int>& ctx) {
+        const int ne = hc_ne(), hc = hp.hc, hd = hp.hc_dim(), G = Wn, back = hp.ple_ngram - 1, nh = hp.ple_heads,
+                  kx = hp.n_expert_used;
+        using clk = std::chrono::steady_clock;
+        const auto t0 = clk::now();
+        wide_host(span);
+        static const int tc_env = std::getenv("RUBY_TC") ? std::atoi(std::getenv("RUBY_TC")) : 7;
+        tc = tc_env & 1;
+        tc_exp = (tc_env & 2) != 0;
+        tc_mmq = (tc_env & 4) != 0;
+        struct TcOff { bool& f; ~TcOff() { f = false; } } tcoff{tc};
+        wide_span = span;
+        wide_pb = pb;
+        for (int i = 0; i < span; ++i) wide_pos_h[i] = pb + i;
+        if (span > wide_posd_n) {   // the span's positions on the device, once
+            if (wide_posd) { ck(cudaStreamSynchronize(st), "wide sync"); cudaFree(wide_posd); }
+            ck(cudaMalloc(&wide_posd, (size_t) span * 4), "wide positions");
+            wide_posd_n = span;
+        }
+        ck(cudaMemcpyAsync(wide_posd, wide_pos_h, (size_t) span * 4, cudaMemcpyHostToDevice, st), "positions");
+        const int nch = (span + R - 1) / R;
+        auto rows_of = [&](int c) { return std::min(R, span - c * R); };
+        Arena keepA;
+        std::swap(keepA.base, A.base); std::swap(keepA.cap, A.cap); std::swap(keepA.at, A.at);
+        A.base = wide_arena; A.cap = wb.cap; A.at = 0;
+        struct Restore { Impl& I; Arena& k; ~Restore() { I.A.base = k.base; I.A.cap = k.cap; I.A.at = 0; k.base = nullptr; I.reset(); } } restore{*this, keepA};
+        reset();
+        const size_t mark = A.at;
+        auto fresh = [&] { A.at = mark; q81c.clear(); q8kc.clear(); q81b.clear(); tgc.clear(); q8kic.clear(); };
+        float *X = wide_x0, *Xn = wide_x1;
+        // the embeddings, hc copies, into the host residual
+        const GTensor& te = *m.tok_embd().t;
+        for (int c = 0; c < nch; ++c) {
+            const int n = rows_of(c), off = c * R;
+            fresh();
+            float* e = A.f((int64_t) n * ne);
+            k::embed_rows((int) te.type, tok_dev, row_bytes(te), ne, d_toks + pb + off, n, e, st);
+            for (int cc = 0; cc < hc; ++cc) k::copy_rows(e, ne, X + (int64_t) cc * ne, hd, ne, n, st);
+            ck(cudaMemcpyAsync(wide_hres + (size_t) off * hd, X, (size_t) n * hd * 4, cudaMemcpyDeviceToHost, st), "residual out");
+        }
+        if (wide_staged) {
+            ck(cudaEventRecord(ev_used[0], st), "fork");
+            ck(cudaStreamWaitEvent(st_copy, ev_used[0], 0), "fork");
+            for (int il = 0; il < std::min(wst_nb, hp.n_layer); ++il) wide_stage_issue(il, il);
+        }
+        // FFN group rows: the arena's room at ~360 KiB a row (RUBY_WIDE_FFN_KB; measured 349 on the MMQ path)
+        static const double ffn_kb = std::getenv("RUBY_WIDE_FFN_KB") ? std::atof(std::getenv("RUBY_WIDE_FFN_KB")) : 300.0;
+        const int Mg = std::min({span, wide_mrows,
+                                 std::max(16, (int) ((double) (wb.cap - mark - 16 * 1048576.0) / (ffn_kb * 1024.0)))});
+        // the residual I/O pipeline: segment i's rows into in[i % 2] on st_io ahead of its compute, its result out of
+        // out[i % 2] behind it. One I/O stream in issue order: a host row is read back only after its write.
+        static const bool io_pipe = !std::getenv("RUBY_WIDE_IO") || std::atoi(std::getenv("RUBY_WIDE_IO")) != 0;
+        cudaStream_t sio = io_pipe ? st_io : st, sout = io_pipe ? st_io2 : st;
+        cudaEvent_t *e_inr = ev_io, *e_inf = ev_io + 2, *e_outr = ev_io + 4, *e_outf = ev_io + 6, e_join = ev_io[8];
+        // one flat sequence of segments: per layer the attention/GDN chunks, then the FFN groups. Segment i's rows come
+        // in on sio (from its rows' last writer, the previous pipe's segment covering its last row) one segment ahead,
+        // go out on sout. The copy engine runs copies in submission order: the lookahead crosses pipe boundaries, and
+        // a layer's expert staging trickles in pieces between the residual copies (flushed before the FFN that reads it).
+        struct Seg { int il, kind, off, n, writer, ffn_first, ffn_last; };
+        std::vector<Seg> segs;
+        {
+            int prev0 = -1, prev1 = -1;   // the previous pipe's [first, end) in segs
+            auto writer_of = [&](int off, int n) {
+                if (prev0 < 0) return -1;
+                for (int j = prev0; j < prev1; ++j)
+                    if (segs[j].off + segs[j].n > off + n - 1) return j;
+                return prev1 - 1;
+            };
+            for (int il = 0; il < hp.n_layer; ++il) {
+                for (int kind = 0; kind < 2; ++kind) {
+                    const int b0 = (int) segs.size();
+                    const int nseg = kind == 0 ? nch : (span + Mg - 1) / Mg;
+                    for (int i = 0; i < nseg; ++i) {
+                        const int off = kind == 0 ? i * R : i * Mg, n = kind == 0 ? rows_of(i) : std::min(Mg, span - off);
+                        segs.push_back({il, kind, off, n, writer_of(off, n), kind == 1 && i == 0, kind == 1 && i == nseg - 1});
+                    }
+                    prev0 = b0;
+                    prev1 = (int) segs.size();
+                }
+            }
+        }
+        const int NS = (int) segs.size();
+        const int pool = 2 * (nch + (span + Mg - 1) / Mg) + 4;   // a writer is at most one pipe back
+        while ((int) ev_wr[0].size() < pool) {
+            cudaEvent_t e;
+            ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "io event");
+            ev_wr[0].push_back(e);
+        }
+        if (sio != st) {
+            ck(cudaEventRecord(e_join, st), "io fork");
+            ck(cudaStreamWaitEvent(sio, e_join, 0), "io fork");
+            ck(cudaStreamWaitEvent(sout, e_join, 0), "io fork");
+            for (int b = 0; b < 2; ++b) {
+                ck(cudaEventRecord(e_inf[b], st), "io");
+                ck(cudaEventRecord(e_outf[b], sout), "io");
+            }
+        }
+        // staging in pieces (on st_copy, after ev_used[b])
+        struct Piece { char* dst; const void* src; size_t bytes; };
+        std::vector<Piece> pieces;
+        size_t piece_at = 0;
+        int piece_layer = -1, piece_buf = 0;
+        auto stage_begin = [&](int il, int b) {
+            ck(cudaEventRecord(ev_used[b], st), "used");
+            ck(cudaStreamWaitEvent(st_copy, ev_used[b], 0), "used");
+            pieces.clear();
+            piece_at = 0;
+            piece_layer = il;
+            piece_buf = b;
+            const Layer& L = m.layers()[il];
+            const size_t bg = L.gate_exps.t->nbytes / hp.n_expert, bu = L.up_exps.t->nbytes / hp.n_expert,
+                         bd = L.down_exps.t->nbytes / hp.n_expert;
+            const std::vector<int>& nr = wide_nr[il];
+            constexpr size_t kPiece = 4u << 20;
+            auto add = [&](char* d, const uint8_t* sr, size_t by) {
+                for (size_t o = 0; o < by; o += kPiece) pieces.push_back({d + o, sr + o, std::min(kPiece, by - o)});
+            };
+            for (size_t i = 0; i < nr.size();) {
+                size_t j = i + 1;
+                while (j < nr.size() && nr[j] == nr[j - 1] + 1) ++j;
+                const size_t n = j - i, e0 = (size_t) nr[i];
+                add(wst[b] + i * bg, L.gate_exps.host + bg * e0, bg * n);
+                add(wst[b] + wst_u + i * bu, L.up_exps.host + bu * e0, bu * n);
+                add(wst[b] + wst_d + i * bd, L.down_exps.host + bd * e0, bd * n);
+                wide_copy_mb += (double) (bg + bu + bd) * n / 1048576.0;
+                i = j;
+            }
+        };
+        auto stage_some = [&](size_t k) {
+            for (; k > 0 && piece_at < pieces.size(); --k, ++piece_at)
+                ck(cudaMemcpyAsync(pieces[piece_at].dst, pieces[piece_at].src, pieces[piece_at].bytes, cudaMemcpyHostToDevice,
+                                   st_copy), "stage");
+        };
+        auto stage_end = [&] {
+            if (piece_layer < 0) return;
+            stage_some(pieces.size());
+            ck(cudaEventRecord(ev_st[piece_buf], st_copy), "stage done");
+            piece_layer = -1;
+        };
+        const int per_layer = nch + (span + Mg - 1) / Mg;
+        size_t piece_rate = 1;
+        auto fetch = [&](int i) {
+            const Seg& sg = segs[i];
+            const int b = i & 1;
+            if (sio != st) {
+                ck(cudaStreamWaitEvent(sio, e_inf[b], 0), "in free");
+                if (sg.writer >= 0) ck(cudaStreamWaitEvent(sio, ev_wr[0][sg.writer % pool], 0), "rows written");
+            }
+            ck(cudaMemcpyAsync(wide_io[b], wide_hres + (size_t) sg.off * hd, (size_t) sg.n * hd * 4, cudaMemcpyHostToDevice, sio), "residual in");
+            if (sio != st) ck(cudaEventRecord(e_inr[b], sio), "in ready");
+        };
+        auto join_io = [&] {
+            if (sio == st) return;
+            ck(cudaEventRecord(e_join, sio), "io join");
+            ck(cudaStreamWaitEvent(st, e_join, 0), "io join");
+            ck(cudaEventRecord(e_join, sout), "io join");
+            ck(cudaStreamWaitEvent(st, e_join, 0), "io join");
+        };
+        wide_ffn_rows = Mg;
+        std::vector<float*> inj0(R), inj1(Mg);
+        std::vector<char> fetched(NS + 1, 0);
+        if (NS > 0) { fetch(0); fetched[0] = 1; }
+        for (int i = 0; i < NS; ++i) {
+            const Seg& sg = segs[i];
+            const int il = sg.il, b = i & 1, off = sg.off, n = sg.n;
+            const Layer& L = m.layers()[il];
+            if (i + 1 < NS && segs[i + 1].writer < i) { fetch(i + 1); fetched[i + 1] = 1; }
+            if (wide_staged) {
+                if (sg.ffn_first) {   // this layer's experts: the rest of its staging, then waited for
+                    if (piece_layer == il) stage_end();
+                    ck(cudaStreamWaitEvent(st, ev_st[il % wst_nb], 0), "staged");
+                } else if (piece_layer >= 0) stage_some(piece_rate);
+            }
+            float* X = wide_io[b];
+            float* Xn = wide_io[2 + b];
+            if (sio != st) {
+                ck(cudaStreamWaitEvent(st, e_inr[b], 0), "in ready");
+                ck(cudaStreamWaitEvent(st, e_outf[b], 0), "out free");
+            }
+            fresh();
+            if (sg.kind == 0) {
+                int* const wide_pos = wide_posd + off;   // (a copy per chunk would queue behind the staging copies)
+                if (il == hp.ple_layer) {   // the chunk's PLE rows (host gather into the pinned buffer, free once synced),
+                                            // in two halves of whole W groups (the PLE layer needs about twice the room)
+                    const int h1 = n > 2 * G ? (n / 2) / G * G : n;
+                    for (int p0 = 0; p0 < n; p0 += h1) {
+                        const int m = std::min(h1, n - p0);
+                        const size_t keep = A.at;
+                        ck(cudaStreamSynchronize(st), "ple sync");
+                        const auto tp = clk::now();
+                        wide_ple_gather(ctx.data() + off + p0, m);
+                        wide_ple_ms += std::chrono::duration<double, std::milli>(clk::now() - tp).count();
+                        char* prows = (char*) A.raw((size_t) m * nh * ple_prb);
+                        ck(cudaMemcpyAsync(prows, wide_ple_h, (size_t) m * nh * ple_prb, cudaMemcpyHostToDevice, st), "PLE rows");
+                        float* Xp = ple(il, X + (int64_t) p0 * hd, m, prows, G);
+                        ck(cudaMemcpyAsync(X + (int64_t) p0 * hd, Xp, (size_t) m * hd * 4, cudaMemcpyDeviceToDevice, st), "ple");
+                        A.at = keep;
+                        q81c.clear(); q8kc.clear(); q81b.clear(); tgc.clear(); q8kic.clear();
+                    }
+                }
+                float* xm = hc_mix(X, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, n, inj0.data());
+                float* bo = hp.recurrent[il] ? gdn(il, xm, n, G) : attn(il, xm, n, wide_pos, G);
+                const int64_t is0 = inj_stride;
+                k::hc_post_rows(X, bo, inj0[0], is0, Xn, ne, hc, n, st);
+                if (std::getenv("RUBY_WIDE_MEM") && off == 0 && (il < 4 || il == hp.ple_layer))
+                    std::fprintf(stderr, "wide mem: layer %d (%s) %d rows: %.0f KiB a row\n", il, hp.recurrent[il] ? "GDN" : "attention",
+                                 n, (double) (A.at - mark) / n / 1024.0);
+            } else {   // the FFN half over groups of up to Mg rows (an expert's weights decoded once for more tokens)
+                float* xf = hc_mix(X, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, n, inj1.data());
+                const int64_t is1 = inj_stride;
+                float* fo = moe_wide(il, xf, n);
+                ck(cudaMemcpyAsync(wide_ids_h + ((size_t) il * span + off) * kx, wide_last_ids, (size_t) n * kx * 4,
+                                   cudaMemcpyDeviceToHost, st), "routing out");
+                k::hc_post_rows(X, fo, inj1[0], is1, Xn, ne, hc, n, st);
+                if (std::getenv("RUBY_WIDE_MEM") && off == 0 && il < 1)
+                    std::fprintf(stderr, "wide mem: FFN %d rows: %.0f KiB a row\n", n, (double) (A.at - mark) / n / 1024.0);
+            }
+            wide_peak = std::max(wide_peak, A.at);
+            if (sio != st) {
+                ck(cudaEventRecord(e_inf[b], st), "in free");
+                ck(cudaEventRecord(e_outr[b], st), "out ready");
+                ck(cudaStreamWaitEvent(sout, e_outr[b], 0), "out ready");
+            }
+            ck(cudaMemcpyAsync(wide_hres + (size_t) off * hd, Xn, (size_t) n * hd * 4, cudaMemcpyDeviceToHost, sout), "residual out");
+            if (sio != st) {
+                ck(cudaEventRecord(e_outf[b], sout), "out free");
+                ck(cudaEventRecord(ev_wr[0][i % pool], sout), "rows written");
+            }
+            if (i + 1 < NS && !fetched[i + 1]) { fetch(i + 1); fetched[i + 1] = 1; }
+            if (sg.ffn_last && wide_staged && il + wst_nb < hp.n_layer) {   // its buffer is free: layer il + nb's experts
+                if (piece_layer >= 0) stage_end();   // (nb = 1: none pending; nb = 2: the next layer's, flushed)
+                stage_begin(il + wst_nb, il % wst_nb);
+                const int deadline = std::max(1, nch + (wst_nb - 1) * per_layer);   // segments until its FFN
+                piece_rate = (pieces.size() + deadline - 1) / deadline;
+                if (!io_pipe) stage_end();
+            }
+        }
+        join_io();   // (the MTP catch-up reads the host residual on st)
+        // the prompt's routing is complete: the trunk is done with its slots, so the cache's seed copies (trunk slots
+        // only) run on the copy stream under the MTP catch-up (the MTP layer's experts are its own)
+        static const bool seed_early = std::getenv("RUBY_WIDE_SEED_EARLY") && std::atoi(std::getenv("RUBY_WIDE_SEED_EARLY")) != 0;
+        const bool early = seed_early && wide_staged;
+        if (early) ck(cudaEventRecord(ev_used[0], st), "trunk done");
+        // the MTP catch-up on (token q, h_{q-1}): h_{pb-1} = h_prev, then the span's rows
+        // (in half chunks of whole W groups: the MTP layer needs about twice a trunk layer's room)
+        const int Rm = R > 2 * G ? (R / 2) / G * G : R;
+        const int nchm = (span + Rm - 1) / Rm;
+        for (int c = 0; c < nchm; ++c) {
+            const int n = std::min(Rm, span - c * Rm), off = c * Rm;
+            fresh();
+            if (c == 0) k::copy_rows(h_prev, hd, Xn, hd, hd, 1, st);
+            else ck(cudaMemcpyAsync(Xn, wide_hres + (size_t) (off - 1) * hd, (size_t) hd * 4, cudaMemcpyHostToDevice, st), "h prev");
+            if (n > 1) ck(cudaMemcpyAsync(Xn + hd, wide_hres + (size_t) off * hd, (size_t) (n - 1) * hd * 4, cudaMemcpyHostToDevice, st), "h rows");
+            int* const wide_pos = wide_posd + off;
+            if (std::getenv("RUBY_WIDE_MEM") && c == 0) std::fprintf(stderr, "wide mem: MTP %d rows starting at %.0f MiB\n", n, A.at / 1048576.0);
+            mtp_pass(n, d_toks + pb + off, wide_pos, Xn, true);
+            if (std::getenv("RUBY_WIDE_MEM") && c == 0) std::fprintf(stderr, "wide mem: MTP %d rows: %.0f KiB a row\n", n, (double) (A.at - mark) / n / 1024.0);
+            wide_peak = std::max(wide_peak, A.at);
+        }
+        if (early) {   // the MTP passes are queued: wait for the trunk alone, then the replay and the copies
+            ck(cudaEventSynchronize(ev_used[0]), "trunk done");
+            ck(cudaStreamWaitEvent(st_copy, ev_used[0], 0), "seed after trunk");
+            wide_seed(st_copy);
+            wide_seeded = true;
+        }
+        if (wide_seeded) {
+            ck(cudaEventRecord(ev_used[1 % std::max(1, wst_nb)], st_copy), "seeded");
+            ck(cudaStreamWaitEvent(st, ev_used[1 % std::max(1, wst_nb)], 0), "seeded");
+        }
+        ck(cudaMemcpyAsync(h_prev, wide_hres + (size_t) (span - 1) * hd, (size_t) hd * 4, cudaMemcpyHostToDevice, st), "h_prev");
+        const int last = (rows_of(nch - 1) - 1) % G + 1;   // the last group, logged: committed by the next pass
+        ck(cudaMemcpyAsync(d_commit, &last, 4, cudaMemcpyHostToDevice, st), "wide commit");
+        ck(cudaStreamSynchronize(st), "wide prefill");
+        if (std::getenv("RUBY_WIDE_LOG"))
+            std::fprintf(stderr, "wide prefill: %d tokens from %d in %d chunks of %d (FFN groups of %d), %.2f s (PLE gather %.0f ms)\n",
+                         span, pb, nch, R, Mg, std::chrono::duration<double>(clk::now() - t0).count(), wide_ple_ms);
+    }
+    int hc_ne() const { return hp.n_embd; }
+    // arena bytes a chunk row needs (measured: GDN ~290 KiB, attention ~260 + the QSA score row, the PLE layer run in
+    // half chunks; RUBY_WIDE_ROW_KB overrides)
+    double wide_row_bytes() const {
+        if (const char* e = std::getenv("RUBY_WIDE_ROW_KB")) return std::atof(e) * 1024.0;
+        int kp = 0;
+        for (int il = 0; il < hp.n_layer; ++il)
+            if (qsa(il)) kp = kp ? std::min(kp, (int) hp.compress_ratio[il]) : (int) hp.compress_ratio[il];
+        const double qsa_row = kp ? (double) (o.max_ctx / kp + 1) * 5.0 : 0.0;   // scores + selection
+        return 340.0 * 1024.0 + qsa_row;
+    }
+    void wide_ple_gather(const int* ctx, int R) {   // ctx[back + t] = token t
+        const int back = hp.ple_ngram - 1, nh = hp.ple_heads;
+        const uint8_t* table = m.ple_table().host;
+        std::vector<const uint8_t*> src;
+        src.reserve((size_t) R * nh);
+        for (int t = 0; t < R; ++t) {
+            const auto idx = ple_rows(ctx, back, t);
+            for (int h = 0; h < nh; ++h) src.push_back(table + ple_prb * (size_t) idx[h]);
+        }
+#ifdef _WIN32
+        for (size_t i0 = 0; i0 < src.size(); i0 += 64) {
+            WIN32_MEMORY_RANGE_ENTRY rng[64];
+            int nr = 0;
+            for (size_t i = i0; i < src.size() && nr < 64; ++i, ++nr) { rng[nr].VirtualAddress = (void*) src[i]; rng[nr].NumberOfBytes = ple_prb; }
+            PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) nr, rng, 0);
+        }
+#endif
+        for (size_t i = 0; i < src.size(); ++i) std::memcpy(wide_ple_h + i * ple_prb, src[i], ple_prb);
+    }
+    // the expert cache seeded from the prompt: its routing replayed through the policy in the W-token windows of the
+    // passes it replaced (every layer, then the tick: what the W-token prefill would have run; RUBY_WIDE_SEED = the
+    // last N windows only), without copies; then the slots whose final expert differs from their content are copied
+    // (fetch admissions, landed and pending tier swaps alike). No window is in flight; the coordinator is idle.
+    int wide_seed_copies = 0;
+    double wide_seed_ms = 0;
+    bool wide_seeded = false;
+    void wide_seed(cudaStream_t cs = nullptr) {   // cs: the copies on it, not waited for (the caller joins it)
+        const int span = wide_span, kx = hp.n_expert_used, W = Wn, ne_ = hp.n_expert, nl = hp.n_layer;
+        if (wide_seeded) { wide_seeded = false; return; }
+        if (span <= 0 || pf_static) return;
+        if (!cs) cs = st;
+        const auto t0 = std::chrono::steady_clock::now();
+        static const int maxw = std::getenv("RUBY_WIDE_SEED") ? std::atoi(std::getenv("RUBY_WIDE_SEED")) : 4096;
+        const int nslot = (int) slot_ptr.size();
+        // each slot's content now: the policy's residency, except slots with a pending copy (unknown: always copied)
+        std::vector<int64_t> have(nslot, -1), want(nslot, -1);
+        for (int l = 0; l < nl; ++l)
+            for (int e = 0; e < ne_; ++e)
+                if (policy->slot(l, e) >= 0) have[policy->slot(l, e)] = (int64_t) l * ne_ + e;
+        std::vector<int64_t> pend(nslot, -1);   // the last copy scheduled into each slot (landing later)
+        for (const ExpertPolicy::Copy& c : copy_queue) { have[c.slot] = -2; pend[c.slot] = (int64_t) c.layer * ne_ + c.expert; }
+        copy_queue.clear();
+        const int nwin = (span + W - 1) / W, w0 = std::max(0, nwin - maxw);
+        std::vector<Routed> in;
+        std::vector<Where> where;
+        std::vector<int> qidx(ne_, -1);
+        for (int w = w0; w < nwin; ++w) {
+            const int t0w = w * W, n = std::min(W, span - t0w);
+            for (int l = 0; l < nl; ++l) {
+                const int* id = wide_ids_h + ((size_t) l * span + t0w) * kx;
+                in.clear();
+                for (int i = 0; i < n * kx; ++i) {
+                    int& q = qidx[id[i]];
+                    if (q < 0) { q = (int) in.size(); in.push_back({id[i], 0}); }
+                    ++in[q].rows;
+                }
+                for (const Routed& r : in) qidx[r.expert] = -1;
+                policy->dispatch(l, in, where);
+            }
+            policy->tick();
+            for (const ExpertPolicy::Copy& c : policy->new_copies) pend[c.slot] = (int64_t) c.layer * ne_ + c.expert;
+            policy->new_copies.clear();
+        }
+        for (int s = 0; s < nslot; ++s) want[s] = pend[s];
+        for (int l = 0; l < nl; ++l)
+            for (int e = 0; e < ne_; ++e)
+                if (policy->slot(l, e) >= 0) want[policy->slot(l, e)] = (int64_t) l * ne_ + e;
+        for (int s = 0; s < nslot; ++s) {
+            if (want[s] < 0 || want[s] == have[s]) continue;
+            const int l = (int) (want[s] / ne_), e = (int) (want[s] % ne_);
+            const Layer& L = m.layers()[l];
+            const size_t bg = L.gate_exps.t->nbytes / ne_, bu = L.up_exps.t->nbytes / ne_, bd = L.down_exps.t->nbytes / ne_;
+            const SlotPtr& d = slot_ptr[s];
+            ck(cudaMemcpyAsync((void*) d.g, L.gate_exps.host + bg * e, bg, cudaMemcpyHostToDevice, cs), "seed g");
+            ck(cudaMemcpyAsync((void*) d.u, L.up_exps.host + bu * e, bu, cudaMemcpyHostToDevice, cs), "seed u");
+            ck(cudaMemcpyAsync((void*) d.d, L.down_exps.host + bd * e, bd, cudaMemcpyHostToDevice, cs), "seed d");
+            ++wide_seed_copies;
+        }
+        if (cs == st) ck(cudaStreamSynchronize(st), "seed copies");
+        wide_seed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
     // PLE on R residuals X [R][hd] (replaced), rows staged by the CPU into the PLE box
-    float* ple(int il, float* X, int R) {
+    float* ple(int il, float* X, int R, const char* wrows = nullptr, int G = 0) {   // wide: rows given, groups of G
         const Layer& L = m.layers()[il];
         const int ne = hp.n_embd, hc = hp.hc, hd = hp.hc_dim(), nh = hp.ple_heads;
         const GTensor& pt = *m.ple_table().t;
-        char* rows = (char*) A.raw((size_t) R * nh * ple_prb);
-        k::box_wait_copy(ple_box.d, nullptr, ple_box.pd + prow_off, rows, (size_t) nh * ple_prb, R, st);
+        const char* rows = wrows;
+        if (!rows) {
+            char* r = (char*) A.raw((size_t) R * nh * ple_prb);
+            k::box_wait_copy(ple_box.d, nullptr, ple_box.pd + prow_off, r, (size_t) nh * ple_prb, R, st);
+            rows = r;
+        }
         float* emb = A.f((int64_t) R * nh * pt.ne[0]);
         k::dequant((int) pt.type, rows, (int64_t) R * nh, pt.ne[0], ple_prb, emb, st);
         float *key = A.f((int64_t) R * hd), *val = A.f((int64_t) R * ne);
@@ -588,7 +1318,8 @@ struct Engine::Impl {
         k::ple_gate_rows(kn, qn, val, gvb, ne, hc, R, st);
         k::rms_norm_rows(gvb, 0, f(L.ple_norm_conv), hc, nrm, 0, ne, R * hc, 1, hp.eps, 1.0f, st);
         float *cv = A.f((int64_t) R * hd), *cs = A.f((int64_t) R * hd), *out = A.f((int64_t) R * hd);
-        k::dconv_window(ple_hist, ple_log, d_commit, nrm, f(L.ple_conv1d), cv, hd, hp.ple_conv, hp.ple_ngram, R, st);
+        if (G > 0) k::dconv_chunk(ple_hist, ple_log, d_commit, nrm, f(L.ple_conv1d), cv, hd, hp.ple_conv, hp.ple_ngram, R, G, st);
+        else k::dconv_window(ple_hist, ple_log, d_commit, nrm, f(L.ple_conv1d), cv, hd, hp.ple_conv, hp.ple_ngram, R, st);
         k::act(k::Act::Silu, cv, cs, (int64_t) R * hd, st);
         k::add(X, gvb, out, (int64_t) R * hd, (int64_t) R * hd, st);
         k::add(out, cs, out, (int64_t) R * hd, (int64_t) R * hd, st);
@@ -650,7 +1381,7 @@ struct Engine::Impl {
     }
 
     // the MTP layer on R rows: tokens d_tok, positions posarr, trunk residuals hin [R][hd] -> mtp_h [R][hd]
-    void mtp_pass(int R, const int* d_tok, const int* posarr, const float* hin) {
+    void mtp_pass(int R, const int* d_tok, const int* posarr, const float* hin, bool wide = false) {
         const int il = hp.n_layer, ne = hp.n_embd, hc = hp.hc, hd = hp.hc_dim();
         const Layer& L = m.layers()[il];
         const GTensor& te = *m.tok_embd().t;
@@ -666,13 +1397,13 @@ struct Engine::Impl {
         std::vector<float*> inj0(R), inj1(R);
         float* xm = hc_mix(X, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, R, inj0.data());
         const int64_t is0 = inj_stride;
-        float* bo = attn(il, xm, R, posarr);
+        float* bo = attn(il, xm, R, posarr, wide ? Wn : 0);
         float* Xa = A.f((int64_t) R * hd);
         k::hc_post_rows(X, bo, inj0[0], is0, Xa, ne, hc, R, st);
         float* xf = hc_mix(Xa, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, R, inj1.data());
         const int64_t is1 = inj_stride;
-        float* fo = moe(il, xf, R, false);
-        k::hc_post_rows(Xa, fo, inj1[0], is1, mtp_h, ne, hc, R, st);
+        float* fo = wide ? moe_wide(il, xf, R) : moe(il, xf, R, false);
+        k::hc_post_rows(Xa, fo, inj1[0], is1, wide ? wide_mtp_out : mtp_h, ne, hc, R, st);
     }
     // the MTP head on one residual -> its argmax token
     void mtp_head(const float* h, int* tok) {
@@ -1235,8 +1966,70 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
             for (int t = 0; t < n; ++t) on_logits(pc + t, E.logits_win + (int64_t) t * hp.n_vocab);
         last = n;
     };
+    // wide prefill (M5.2): the passes between the first and the last in chunks of many tokens (RUBY_WIDE=0: off)
+    static const int wide_chunk = std::getenv("RUBY_WIDE") ? std::atoi(std::getenv("RUBY_WIDE")) : 510;
+    int wch = wide_chunk / W * W;
+    bool wide = wch >= W && c_last > 2 * W;
+    std::vector<int> wctx;   // the tokens from position p0 - back (-1 before 0), for the PLE rows
+    const int back = hp.ple_ngram - 1;
+    if (wide) {
+        // the chunk from the free VRAM: the arena (~0.62 MiB a row measured at 510 rows: 0.75 taken), the row buffers,
+        // the expert staging (two layers' missing experts), a margin left free (RUBY_WIDE_MARGIN MiB)
+        static const double margin = (std::getenv("RUBY_WIDE_MARGIN") ? std::atof(std::getenv("RUBY_WIDE_MARGIN")) : 128.0) * 1048576.0;
+        if (!E.wb.base) {
+            size_t nmax = 0, eb = 0;
+            for (int il = 0; il < hp.n_layer; ++il) {
+                size_t n = 0;
+                for (int e = 0; e < hp.n_expert; ++e) n += E.policy->slot(il, e) < 0;
+                nmax = std::max(nmax, n);
+                const Layer& L = E.m.layers()[il];
+                eb = std::max(eb, (size_t) ((L.gate_exps.t->nbytes + L.up_exps.t->nbytes + L.down_exps.t->nbytes) / hp.n_expert));
+            }
+            double stage = 2.0 * (nmax + 16) * eb;
+            const double per_row = E.wide_row_bytes() + (4.0 * 1.25 + 1.0) * hd * 4 + 4.0 * hp.n_expert_used * hp.n_layer;
+            size_t fr = 0, tot = 0;
+            cudaMemGetInfo(&fr, &tot);
+            double rows = ((double) fr - margin - stage - 32.0 * 1048576.0) / per_row;
+            E.wst_nb = 2;
+            if (rows < 96) {   // one staging buffer: a bigger chunk
+                stage /= 2;
+                E.wst_nb = 1;
+                rows = ((double) fr - margin - stage - 32.0 * 1048576.0) / per_row;
+            }
+            if (rows < wch) wch = std::max(0, (int) rows) / W * W;
+        }
+        const int span = c_last - W;   // the passes the chunks replace
+        if (wch < 8 * W) wide = false;
+        else {
+            const int nch = (span + wch - 1) / wch;
+            wch = ((span + nch - 1) / nch + W - 1) / W * W;   // equal chunks (the last one seeds the cache)
+        }
+    }
+    if (wide) {
+        try {
+            E.wide_alloc(wch, (size_t) (E.wide_row_bytes() * wch) + (32u << 20));
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "engine: wide prefill off (%s)\n", ex.what());
+            cudaGetLastError();
+            wide = false;
+        }
+    }
+    if (wide) {
+        wctx.assign(back, -1);
+        const int have = std::min(back, p0);
+        if (have > 0)
+            ck(cudaMemcpy(wctx.data() + back - have, E.d_toks + p0 - have, (size_t) have * 4, cudaMemcpyDeviceToHost), "context");
+        wctx.insert(wctx.end(), prompt.begin(), prompt.end());   // wctx[back + i] = the token at p0 + i
+    }
     for (int c0 = 0; c0 < n_in;) {
         if (*E.abort_h) { E.prefilling = false; return false; }
+        if (wide && c0 > 0 && c0 < c_last) {   // every pass up to the last, layer-major
+            E.wide_tables();   // the residency now (the eager pass admits and swaps experts)
+            E.wide_prefill(p0 + c0, c_last - c0, wch, std::vector<int>(wctx.begin() + c0, wctx.begin() + back + c_last));
+            E.wide_seed();     // before the last pass: decode starts from the prompt's residency
+            c0 = c_last;
+            continue;
+        }
         // the full passes between the first (eager: small weights get converted on first use, before any capture)
         // and the last: one WHILE graph, no host in the loop
         if (c0 > 0 && c0 < c_last && E.pf_graph && !on_logits && !E.pf_head_all) {
@@ -1279,6 +2072,14 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
         c0 += W;
     }
     E.prefilling = false;
+    if (wide && std::getenv("RUBY_WIDE_LOG")) {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        std::fprintf(stderr, "wide prefill: chunk %d, arena peak %.0f MiB of %.0f, staging %s %.0f MiB, copied %.0f MiB, VRAM free %.0f MiB, seed copies %d (%.0f ms)\n",
+                     wch, E.wide_peak / 1048576.0, E.wb.cap / 1048576.0, E.wide_staged ? "on" : "off", (double) E.wst_nb * E.wst_cap / 1048576.0,
+                     E.wide_copy_mb, fr / 1048576.0, E.wide_seed_copies, E.wide_seed_ms);
+    }
+    if (wide && !std::getenv("RUBY_WIDE_KEEP")) { E.wide_free(); E.wide_host_free(); }
     // the token after the prompt, the first window and its drafts
     int am[8];
     ck(cudaMemcpy(am, E.d_am, sizeof(am), cudaMemcpyDeviceToHost), "prefill argmax");
