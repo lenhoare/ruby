@@ -635,6 +635,8 @@ const float* Forward::verify(const int32_t* tokens, int W) {
         const Layer& L = m_.layers()[il];
         if (il == hp.ple_layer) S.ple_window(il, X.data(), p0, W);
         for (int t = 0; t < W; ++t) xm[t] = S.hc_mix(X[t], L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, &inj0[t]);
+        if (probe)   // (the window's rows: occurrence t)
+            for (int t = 0; t < W; ++t) probe("hc_mixed_w-" + std::to_string(il), t, xm[t], ne);
         if (hp.recurrent[il]) S.gdn_window(il, xm.data(), bo.data(), W);
         else for (int t = 0; t < W; ++t) bo[t] = S.attn(il, xm[t], p0 + t);   // writes K/V at p0 + t, then attends
         for (int t = 0; t < W; ++t) {

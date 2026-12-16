@@ -185,6 +185,19 @@ struct Engine::Impl {
     int *ring_h = nullptr, *ring_d = nullptr;
     volatile int *ringn_h = nullptr, *ringn_d = nullptr;
     int ring_cap = 0;
+    // white-box signals (o.signals): per-row stats, the signal ring beside the token ring, the span state, the
+    // routing histogram, the trunk layers' routing of the last window
+    bool sig_on = false;
+    k::SigRow* d_sigrow = nullptr;
+    k::SigTok *sig_h = nullptr, *sig_d = nullptr;
+    k::SigState* d_sigst = nullptr;
+    unsigned* d_hist = nullptr;
+    int* d_winids = nullptr;
+    // white-box probes (o.probe_layers): slot per trunk layer (-1: none), the last verify's rows, the live ring
+    std::vector<int> probe_slot;
+    int probe_n = 0, probe_cap = 0;
+    float* d_probe = nullptr;
+    uint16_t *probe_h = nullptr, *probe_d = nullptr;
     struct Box { k::BoxHead* h = nullptr; k::BoxHead* d = nullptr; char* ph = nullptr; char* pd = nullptr; };
     Box ple_box;
     std::vector<Box> moe_box;
@@ -571,7 +584,8 @@ struct Engine::Impl {
         float* lg = A.f((int64_t) R * nexp);
         float* sgl = A.f(R);
         mv2(L.gate_inp, lg, L.gate_inp_shexp, sgl, x, R);   // the router and the shared expert's gate logit
-        int* ids = A.i(nj);
+        // (white-box signals: the trunk's routing kept for the histogram)
+        int* ids = sig_on && il < hp.n_layer && R <= kMaxW ? d_winids + (int64_t) il * kMaxW * kx : A.i(nj);
         float* wts = A.f(nj);
         if (handoff && publish_fused)   // the router's kernel also publishes the CPU's handoff
             k::router_topk_publish(lg, nexp, kx, ids, wts, R, moe_box[il].d, x, (float*) (moe_box[il].pd + mx_off), ne,
@@ -1413,6 +1427,8 @@ struct Engine::Impl {
             const Layer& L = m.layers()[il];
             if (il == hp.ple_layer) { X = ple(il, X, R); xn_next = nullptr; }
             float* xm = hc_mix(X, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, R, inj0.data(), xn_next);
+            if (probe_n && probe_slot[il] >= 0)   // (white-box probe) the layer's input rows
+                k::copy_rows(xm, ne, d_probe + (int64_t) probe_slot[il] * kMaxW * ne, ne, ne, R, st);
             float* bo = hp.recurrent[il] ? gdn(il, xm, R) : attn(il, xm, R, d_vpos);
             const int64_t is0 = inj_stride;
             float* Xa = post(X, bo, inj0[0], is0, &L.hc_ffn_norm);
@@ -1436,6 +1452,7 @@ struct Engine::Impl {
                 k::sample_rows(logits_win, R, hp.n_vocab, d_vpos, d_samp, d_am, st);
             else
                 k::argmax_rows(logits_win, R, hp.n_vocab, d_am, st);
+            if (sig_on) k::sig_stats(logits_win, R, hp.n_vocab, d_sigrow, st);
         }
         if (tier_open) {   // the window's tier copies are done before the next window (and the arena's reuse)
             ck(cudaEventRecord(ev_tjoin, st_tier), "tier join");
@@ -1501,6 +1518,10 @@ struct Engine::Impl {
         verify(Wn);
         k::accept(d_am, d_win, Wn, d_toks, d_pos, d_p0, d_a, d_commit, d_dpos, d_mtok, d_mpos, ring_d, ringn_d, ring_cap,
                   d_gen, d_eog, n_eog, d_stop, st);
+        if (sig_on)
+            k::sig_commit(logits_win, hp.n_vocab, d_sigrow, d_toks, d_p0, d_a, Wn, ringn_d, ring_cap, sig_d, d_winids,
+                          hp.n_layer, kMaxW * hp.n_expert_used, hp.n_expert_used, hp.n_expert, d_hist, d_sigst, st);
+        if (probe_cap) k::probe_commit(d_probe, probe_n, kMaxW, hp.n_embd, d_a, ringn_d, probe_cap, probe_d, st);
         mtp_pass(Wn, d_mtok, d_mpos, h_win);   // catch-up: rows 1..a real, the rest overwritten before they are read
         k::select_row(mtp_h, d_a, -1, hd, h_sel, st);
         mtp_head(h_sel, d_win + 1);
@@ -1577,9 +1598,12 @@ struct Engine::Impl {
         const bool pre = prefilling.load();
         if (pre && pf_static) {
             where.resize(in.size());
-            for (size_t q = 0; q < in.size(); ++q) where[q] = policy->resident(l, in[q].expert) ? Where::Vram : Where::Cpu;
+            for (size_t q = 0; q < in.size(); ++q)
+                where[q] = policy->resident(l, in[q].expert) ? Where::Vram : o.deterministic ? Where::Pcie : Where::Cpu;
         } else {
             policy->dispatch(l, in, where);
+            if (o.deterministic)   // (white-box) the GPU's kernels for every expert: the CPU's rounding differs
+                for (auto& w : where) if (w == Where::Cpu) w = Where::Pcie;
             int nmiss = 0;
             for (size_t q = 0; q < in.size() && !pre; ++q) {
                 ps.w_rows += in[q].rows;
@@ -1768,6 +1792,8 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
     };
     lmark("impl");
     if (o.W < 2 || o.W > kMaxW) throw std::runtime_error("engine: W must be 2..4");
+    if (o.deterministic && o.W * hp.n_expert_used > Impl::kFetchMax)
+        throw std::runtime_error("engine: deterministic mode needs W <= 3 (the fetch area)");
     if (hp.n_layer_all <= hp.n_layer) throw std::runtime_error("engine: the model has no MTP layer");
     ck(cudaStreamCreateWithFlags(&E.st, cudaStreamNonBlocking), "stream");
     ck(cudaStreamCreateWithFlags(&E.st_side, cudaStreamNonBlocking), "stream");
@@ -1874,6 +1900,33 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
         E.ring_d = (int*) d;
         E.ringn_h = (volatile int*) E.mapped(256, &d);
         E.ringn_d = (volatile int*) d;
+    }
+    if (o.signals) {   // white-box signals: nothing allocated without them
+        E.sig_on = true;
+        void* d;
+        E.sig_h = (k::SigTok*) E.mapped((size_t) E.ring_cap * sizeof(k::SigTok), &d);
+        E.sig_d = (k::SigTok*) d;
+        E.d_sigrow = E.keep<k::SigRow>(kMaxW);
+        E.d_sigst = E.keep<k::SigState>(1);
+        E.d_hist = E.keep<unsigned>((int64_t) 2 * hp.n_layer * hp.n_expert);
+        E.d_winids = E.keep<int>((int64_t) hp.n_layer * kMaxW * hp.n_expert_used);
+        ck(cudaMemset(E.d_winids, 0xff, (size_t) hp.n_layer * kMaxW * hp.n_expert_used * 4), "signals");
+        ck(cudaMemset(E.d_hist, 0, (size_t) 2 * hp.n_layer * hp.n_expert * 4), "signals");
+    }
+    if (!o.probe_layers.empty()) {   // white-box probes: nothing allocated without them
+        E.probe_slot.assign(hp.n_layer, -1);
+        for (int l : o.probe_layers) {
+            if (l < 0 || l >= hp.n_layer) throw std::runtime_error("engine: probe layer " + std::to_string(l) + " out of range");
+            if (E.probe_slot[l] < 0) E.probe_slot[l] = E.probe_n++;
+        }
+        if (E.probe_n != (int) o.probe_layers.size()) throw std::runtime_error("engine: probe layers repeat");
+        E.d_probe = E.keep<float>((int64_t) E.probe_n * kMaxW * hp.n_embd);
+        if (o.probe_tokens > 0) {
+            E.probe_cap = o.probe_tokens;
+            void* d;
+            E.probe_h = (uint16_t*) E.mapped((size_t) E.probe_cap * E.probe_n * hp.n_embd * 2, &d);
+            E.probe_d = (uint16_t*) d;
+        }
     }
     const int ne = hp.n_embd, kx = hp.n_expert_used;
     E.mx_off = 0;
@@ -2103,6 +2156,8 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
         sync();
         if (on_logits)
             for (int t = 0; t < n; ++t) on_logits(pc + t, E.logits_win + (int64_t) t * hp.n_vocab);
+        if (on_row)
+            for (int t = 0; t < n; ++t) on_row(pc + t, t);
         last = n;
     };
     // wide prefill (M5.2): the passes between the first and the last in chunks of many tokens (RUBY_WIDE=0: off)
@@ -2112,6 +2167,7 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     // experts for the misses instead of host reads)
     static const int wide_min = std::getenv("RUBY_WIDE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_MIN")) : 48;
     bool wide = wch >= W && c_last > 2 * W && (c_last - W >= wide_min || !E.pf_graph || on_logits || E.pf_head_all);
+    if (on_row) wide = false;   // (white-box probe dumps: every pass through verify, each position reported)
     std::vector<int> wctx;   // the tokens from position p0 - back (-1 before 0), for the PLE rows
     const int back = hp.ple_ngram - 1;
     // a short span reads its few routed missing experts from host memory: staging them all costs ~0.3 s (measured:
@@ -2257,6 +2313,20 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     ck(cudaMemcpy(E.d_stop, &stop, 4, cudaMemcpyHostToDevice), "stop");
     E.ring_h[0] = c;
     *E.ringn_h = 1;
+    if (E.sig_on) {   // the first token's signals: the last pass's row last - 1
+        k::SigRow r;
+        float lg;
+        ck(cudaMemcpy(&r, E.d_sigrow + (last - 1), sizeof r, cudaMemcpyDeviceToHost), "signals");
+        ck(cudaMemcpy(&lg, E.logits_win + (int64_t) (last - 1) * hp.n_vocab + c, 4, cudaMemcpyDeviceToHost), "signals");
+        k::SigTok& g = E.sig_h[0];
+        g.tok = c;
+        g.lp = lg - r.lse;
+        g.ent = r.ent;
+        g.margin = r.tv[0] - r.tv[1];
+        g.acc = g.rej = 0;
+        g.span = 1;
+        for (int i = 0; i < k::kSigK; ++i) { g.ti[i] = r.ti[i]; g.tlp[i] = r.tv[i] - r.lse; }
+    }
     E.mtp_pass(1, E.d_mtok, E.d_mpos, E.h_win + (int64_t) (last - 1) * hd);
     k::copy_rows(E.mtp_h, hd, E.h_sel, hd, hd, 1, E.st);
     E.mtp_head(E.h_sel, E.d_win + 1);
@@ -2526,12 +2596,30 @@ void Engine::round() {
 }
 
 void Engine::report() {
-    if (on_logits) {
+    if (on_logits || on_row) {
         int a, p0;
         ck(cudaMemcpy(&a, I->d_a, 4, cudaMemcpyDeviceToHost), "a");
         ck(cudaMemcpy(&p0, I->d_p0, 4, cudaMemcpyDeviceToHost), "p0");
-        for (int t = 0; t < a; ++t) on_logits(p0 + t, I->logits_win + (int64_t) t * I->hp.n_vocab);
+        if (on_logits)
+            for (int t = 0; t < a; ++t) on_logits(p0 + t, I->logits_win + (int64_t) t * I->hp.n_vocab);
+        if (on_row)
+            for (int t = 0; t < a; ++t) on_row(p0 + t, t);
     }
+}
+std::vector<float> Engine::probe_row(int k, int row) const {
+    if (k < 0 || k >= I->probe_n || row < 0 || row >= kMaxW) throw std::runtime_error("engine: probe_row out of range");
+    std::vector<float> v(I->hp.n_embd);
+    ck(cudaMemcpy(v.data(), I->d_probe + ((int64_t) k * kMaxW + row) * I->hp.n_embd, v.size() * 4, cudaMemcpyDeviceToHost), "probe");
+    return v;
+}
+int Engine::probe_count() const {
+    if (!I->probe_cap) return 0;
+    return std::max(0, std::min((int) *I->ringn_h - 1, I->probe_cap));
+}
+std::vector<uint16_t> Engine::probe_live(int n) const {
+    n = std::max(0, std::min(n, probe_count()));
+    const size_t per = (size_t) I->probe_n * I->hp.n_embd;
+    return std::vector<uint16_t>(I->probe_h, I->probe_h + (size_t) n * per);
 }
 
 std::string Engine::cpu_report() const {
@@ -2609,6 +2697,47 @@ bool Engine::stopped() const {
     return v != 0;
 }
 
+bool Engine::signals_on() const { return I->sig_on; }
+void Engine::signals_begin(int32_t think_end, bool in_thinking) {
+    Impl& E = *I;
+    if (!E.sig_on) return;
+    sync();
+    const int32_t c = *E.ringn_h > 0 ? E.ring_h[0] : -1;
+    k::SigState s{};
+    s.last_span = in_thinking ? 0 : 1;   // the first token (from the prompt's last pass)
+    s.span = in_thinking && c != think_end ? 0 : 1;
+    s.think_end = think_end;
+    if (*E.ringn_h > 0) E.sig_h[0].span = s.last_span;
+    ck(cudaMemcpy(E.d_sigst, &s, sizeof s, cudaMemcpyHostToDevice), "signals");
+    ck(cudaMemset(E.d_hist, 0, (size_t) 2 * E.hp.n_layer * E.hp.n_expert * 4), "signals");
+}
+std::vector<TokenSignal> Engine::signals(int n_top) const {
+    std::vector<TokenSignal> v;
+    if (!I->sig_on) return v;
+    const int n = std::min((int) *I->ringn_h, I->ring_cap);
+    n_top = std::max(0, std::min(n_top, k::kSigK));
+    v.resize(n);
+    for (int i = 0; i < n; ++i) {
+        const k::SigTok& g = I->sig_h[i];
+        TokenSignal& t = v[i];
+        t.token = g.tok;
+        t.logprob = g.lp;
+        t.entropy = g.ent;
+        t.margin = g.margin;
+        t.drafts_accepted = g.acc;
+        t.drafts_rejected = g.rej;
+        t.span = g.span;
+        for (int k = 0; k < n_top; ++k) t.top.push_back({g.ti[k], g.tlp[k]});
+    }
+    return v;
+}
+std::vector<uint32_t> Engine::routing_hist() const {
+    std::vector<uint32_t> h;
+    if (!I->sig_on) return h;
+    h.resize((size_t) 2 * I->hp.n_layer * I->hp.n_expert);
+    ck(cudaMemcpy(h.data(), I->d_hist, h.size() * 4, cudaMemcpyDeviceToHost), "signals");
+    return h;
+}
 std::vector<int32_t> Engine::generated() const {
     const int n = std::min((int) *I->ringn_h, I->ring_cap);
     return std::vector<int32_t>(I->ring_h, I->ring_h + n);

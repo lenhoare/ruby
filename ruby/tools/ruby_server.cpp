@@ -7,6 +7,22 @@
 //   POST /v1/messages                 Anthropic messages (stream / not; thinking blocks; tool_use; usage)
 //   POST /v1/messages/count_tokens    Anthropic token count
 //
+// White-box (off unless its flag is given; see whitebox-spec.md):
+//   --snapshots N [--snapshot-gib G]   pinned snapshots by ID, the oldest evicted past N or G GiB:
+//   POST   /snapshot                   {"at": "turn_end" | "prompt", "kv": false} -> {"id", "tokens", ...}
+//   POST   /snapshot/{id}/load         the session back to that state (and its sampling as the next request's default)
+//   DELETE /snapshot/{id}              drop it
+//   GET    /snapshot                   the pinned snapshots
+//   --signals                          per-token signals: "logprobs": true [, "top_logprobs": n <= 20] gives the
+//                                      standard logprobs field (content, plus reasoning_content); "ruby_signals": true
+//                                      gives a ruby_signals field (logprob / entropy / margin per token, span
+//                                      totals with the drafts accepted / rejected, the routing histogram per span).
+//                                      Streaming: both in the final chunk (OpenAI) / message_delta (Anthropic).
+//   --deterministic                    every expert on the GPU's kernels: output independent of expert residency
+//   --probe-layers 12,20,28 [--probe-tokens 4096]
+//                                      "ruby_probe": true gives a ruby_probe field: the chosen layers' inputs while
+//                                      the trunk ran each generated token, fp16, base64 per layer
+//
 // One engine, one slot: requests queue and run one at a time on the engine thread. A request's prompt reuses the
 // longest token prefix the engine holds: the live session, or a snapshot from the prefix cache (host RAM: the
 // recurrent state at the system-prompt / prompt / turn boundaries, with the KV rows shared between them and copied off
@@ -17,7 +33,7 @@
 // Usage: ruby-server model.gguf [--host 127.0.0.1] [--port 8080] [--ctx-size 32768] [--reserve-gib 1.5]
 //                    [--profile file] [--alias name] [--api-key key] [--cache-gib 4] [--max-tokens 8192]
 //                    [--temp 1.0] [--top-k 20] [--top-p 0.95] [--min-p 0] [--reasoning-effort high|low|xhigh|off]
-//                    [--window 3] [--verbose]
+//                    [--window 3] [--verbose] [--snapshots N] [--snapshot-gib 4]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,9 +42,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -145,6 +164,18 @@ struct Config {
     int max_entries = 24;
     ruby::Sampling smp{1.0f, 0.95f, 0.0f, 20, 1};
     std::string effort = "high";
+    int snap_max = 0;          // --snapshots: pinned snapshots (0: the white-box snapshot API is off)
+    double snap_gib = 4.0;     // --snapshot-gib: their host memory cap
+    bool deterministic = false;   // --deterministic: output independent of expert residency (slower)
+    bool signals = false;         // --signals: per-token signals (logprobs, ruby_signals)
+    std::vector<int> probe_layers;   // --probe-layers: live probe readout (ruby_probe)
+    int probe_tokens = 4096;         // --probe-tokens: its ring (generated tokens a reply)
+};
+
+// an HTTP error from the engine thread (white-box control requests)
+struct HttpError : std::runtime_error {
+    int status;
+    HttpError(int s, const std::string& m) : std::runtime_error(m), status(s) {}
 };
 
 // ---- a request on its way through the engine
@@ -152,6 +183,7 @@ struct Event {
     enum Kind { Reasoning, Content } kind;
     std::string text;
 };
+enum : unsigned { kSetTemp = 1, kSetTopP = 2, kSetTopK = 4, kSetMinP = 8, kSetSeed = 16 };
 struct Job {
     // in
     ruby::ChatPrompt prompt;
@@ -160,6 +192,13 @@ struct Job {
     std::vector<std::string> stops;
     json tool_schemas = json::object();   // function name -> parameters schema (argument types)
     std::string api;                     // "openai" | "anthropic" (logging)
+    unsigned smp_set = 0;                // the sampling fields the request set (kSet*)
+    std::function<void(Job&)> op;        // a control request (snapshots): runs on the engine thread instead
+    json op_out;
+    bool want_logprobs = false, want_signals = false, want_probe = false;   // white-box signals requested
+    json ruby_probe;
+    int top_logprobs = 0;
+    json logprobs, ruby_signals;                        // their output
     // out
     std::mutex mu;
     std::condition_variable cv;
@@ -231,6 +270,32 @@ public:
     }
     const ruby::ChatFormat& format() const { return fmt; }
 
+    // a control request on the engine thread, in the request queue (white-box snapshots); throws HttpError
+    json control(std::function<json()> f) {
+        auto j = std::make_shared<Job>();
+        j->api = "control";
+        int status = 200;
+        std::string err;
+        j->op = [&](Job& jj) {
+            try {
+                jj.op_out = f();
+            } catch (const HttpError& e) {
+                status = e.status;
+                err = e.what();
+            }
+        };
+        submit(j);
+        std::deque<Event> ev;
+        while (!j->take(ev, 100)) {}
+        if (j->finish == "error") throw HttpError(j->http_status, j->error);
+        if (status != 200) throw HttpError(status, err);
+        return j->op_out;
+    }
+    json snap_save(const std::string& at, bool kv_host) { return control([=] { return do_save(at, kv_host); }); }
+    json snap_load(const std::string& id) { return control([=] { return do_load(id); }); }
+    json snap_drop(const std::string& id) { return control([=] { return do_drop(id); }); }
+    json snap_list() { return control([=] { return do_list(); }); }
+
 private:
     struct KvBlob {
         std::vector<uint8_t> data;
@@ -245,6 +310,14 @@ private:
         std::shared_ptr<KvBlob> kv;
         uint64_t used = 0;
         const char* what = "";
+        int pins = 0;   // pinned snapshots on it: kept out of the prefix cache's eviction
+    };
+    // a pinned snapshot (white-box): an entry and the sampling of the request it came from
+    struct Pin {
+        std::shared_ptr<Entry> e;
+        ruby::Sampling smp;
+        std::string at;
+        uint64_t seq = 0;
     };
     // a reply this server released: its message form and the tokens it was (the history form of it)
     struct Record {
@@ -362,12 +435,12 @@ private:
         dev_.assign(toks.begin(), toks.begin() + to);
         return true;
     }
-    void add_entry(const char* what) {
+    std::shared_ptr<Entry> add_entry(const char* what) {
         const int p = E.pos();
-        if (p <= 0) return;
+        if (p <= 0) return nullptr;
         auto h = E.history();
         for (auto& e : entries_)
-            if (e->pos == p && prefix_of(e->hist, p, h)) { e->used = ++tick_; return; }   // already there
+            if (e->pos == p && prefix_of(e->hist, p, h)) { e->used = ++tick_; return e; }   // already there
         auto e = std::make_shared<Entry>();
         e->fixed.kv = false;
         E.save(e->fixed, true);   // lands in the background (by the next snapshot call or flush_saves)
@@ -377,23 +450,29 @@ private:
         e->what = what;
         entries_.push_back(e);
         evict();
+        return e;
     }
-    void evict() {
-        auto bytes = [&] {
-            size_t b = 0;
-            std::vector<const KvBlob*> seen;
-            for (auto& e : entries_) {
-                b += e->fixed.bytes();
-                if (e->kv && std::find(seen.begin(), seen.end(), e->kv.get()) == seen.end()) {
-                    seen.push_back(e->kv.get());
-                    b += e->kv->data.size();
-                }
+    // the host bytes of the pinned (or the unpinned) entries: their snapshots and the KV blobs they use
+    size_t entry_bytes(bool pinned) const {
+        size_t b = 0;
+        std::vector<const KvBlob*> seen;
+        for (auto& e : entries_) {
+            if ((e->pins > 0) != pinned) continue;
+            b += e->fixed.bytes();
+            if (e->kv && std::find(seen.begin(), seen.end(), e->kv.get()) == seen.end()) {
+                seen.push_back(e->kv.get());
+                b += e->kv->data.size();
             }
-            return b;
-        };
+        }
+        return b;
+    }
+    void evict() {   // the prefix cache (least recently used first); pinned entries are not its to evict
         const size_t cap = (size_t) (cfg.cache_gib * 1073741824.0);
-        while (!entries_.empty() && ((int) entries_.size() > cfg.max_entries || bytes() > cap)) {
-            auto it = std::min_element(entries_.begin(), entries_.end(), [](auto& a, auto& b) { return a->used < b->used; });
+        auto unpinned = [&] { return (int) std::count_if(entries_.begin(), entries_.end(), [](auto& e) { return e->pins == 0; }); };
+        while (unpinned() > 0 && (unpinned() > cfg.max_entries || entry_bytes(false) > cap)) {
+            auto it = entries_.end();
+            for (auto i = entries_.begin(); i != entries_.end(); ++i)
+                if ((*i)->pins == 0 && (it == entries_.end() || (*i)->used < (*it)->used)) it = i;
             E.flush_saves();   // (a pending snapshot's entry must not be erased under it)
             entries_.erase(it);
         }
@@ -431,8 +510,18 @@ private:
     }
 
     void run(Job& j) {
+        if (j.op) { j.op(j); return; }
         j.t_wait = since(j.t_submit);
         const auto t0 = clk::now();
+        if (load_smp_pending_) {   // after a snapshot load: its sampling for the fields this request leaves unset
+            const ruby::Sampling& d = load_smp_;
+            if (!(j.smp_set & kSetTemp)) j.smp.temp = d.temp;
+            if (!(j.smp_set & kSetTopP)) j.smp.top_p = d.top_p;
+            if (!(j.smp_set & kSetTopK)) j.smp.top_k = d.top_k;
+            if (!(j.smp_set & kSetMinP)) j.smp.min_p = d.min_p;
+            if (!(j.smp_set & kSetSeed)) j.smp.seed = d.seed;
+            load_smp_pending_ = false;
+        }
         if (idle_.pending) idle_ = {};   // a background rebuild that was stopped: the request decides now
         const auto rt = fmt.tokens(j.prompt, [this](const ruby::ChatMsg& m, const std::string& eff, std::vector<int32_t>& b) {
             return reuse(m, eff, b);
@@ -477,6 +566,8 @@ private:
             best = 0;
         }
         j.cached_tokens = best;
+        // the request's sampling before its prompt runs: the prompt's last pass draws the reply's first token
+        E.set_sampling(j.smp);
         const char* from = use_live ? "live session" : pick ? pick->what : "empty";
         current_toks_ = toks;
         // the system prompt boundary (a shared system prompt / tool list starts other conversations), the prompt but
@@ -498,6 +589,8 @@ private:
             lap("snap");
             at = P - 1;
         }
+        if (cfg.snap_max > 0 && at == P - 1 && E.pos() == P - 1 && !find_entry(P - 1, toks))
+            add_entry("prompt");   // (white-box: the state before the reply, for a snapshot at "prompt")
         if (!run_span(toks, at, P, &j)) return cancelled(j, t0);
         lap("last");
         if (stime) std::fprintf(stderr, "  [timing] ms%s\n", tl.c_str());
@@ -505,7 +598,9 @@ private:
         j.t_prompt = since(t0);
         // generate
         const auto t1 = clk::now();
-        E.set_sampling(j.smp);
+        last_smp_ = j.smp;
+        last_toks_ = toks;
+        have_last_ = true;
         const int n_total = std::max(1, std::min(j.max_tokens, room));
         const bool tools = !j.prompt.tools.empty();
         ruby::ReplyParser rp(tk, ruby::ChatFormat::starts_in_reasoning(j.prompt.effort), j.stops, tools);
@@ -514,6 +609,10 @@ private:
             if ((int) g.size() > n_total) g.resize(n_total);
             for (auto& d : rp.feed(g, final && !j.cancel)) j.push(d.reasoning ? Event::Reasoning : Event::Content, std::move(d.text));
         };
+        if (E.signals_on()) {   // (white-box) the span state: the reply starts in its reasoning or not
+            const auto te = fmt.enc("</think>");
+            E.signals_begin(te.size() == 1 ? te[0] : -1, ruby::ChatFormat::starts_in_reasoning(j.prompt.effort));
+        }
         E.generate_async(n_total);
         bool stop_sent = false;
         while (E.running()) {
@@ -529,6 +628,8 @@ private:
         if (j.cancel) rp.cut_at_released();
         j.t_gen = since(t1);
         j.completion_tokens = rp.consumed();
+        if (E.signals_on() && (j.want_logprobs || j.want_signals)) build_signals(j);
+        if (j.want_probe) build_probe(j);
         j.reasoning = rp.reasoning();
         j.content = rp.content();
         j.has_reasoning = ruby::ChatFormat::starts_in_reasoning(j.prompt.effort);
@@ -644,6 +745,213 @@ private:
         add_entry("turn end");
     }
 
+    // ---- white-box signals (--signals): the reply's tokens with their signals, as the API fields
+    void build_signals(Job& j) {
+        const auto sig = E.signals(j.top_logprobs);
+        const int n = std::min(j.completion_tokens, (int) sig.size());
+        auto bytes = [](const std::string& t) {
+            json a = json::array();
+            for (unsigned char ch : t) a.push_back((int) ch);
+            return a;
+        };
+        auto is_eog = [&](int32_t t) { return tk.is_eog(t); };
+        if (j.want_logprobs) {
+            json content = json::array(), reasoning = json::array();
+            for (int i = 0; i < n; ++i) {
+                const auto& s = sig[i];
+                if (is_eog(s.token)) continue;
+                const std::string t = tk.piece(s.token);
+                json top = json::array();
+                for (auto& [id, lp] : s.top) {
+                    const std::string tt = tk.piece(id);
+                    top.push_back({{"token", tt}, {"logprob", lp}, {"bytes", bytes(tt)}});
+                }
+                json e = {{"token", t}, {"logprob", s.logprob}, {"bytes", bytes(t)}, {"top_logprobs", top}};
+                (s.span == 0 ? reasoning : content).push_back(e);
+            }
+            j.logprobs = {{"content", content}};
+            if (!reasoning.empty()) j.logprobs["reasoning_content"] = reasoning;
+        }
+        if (j.want_signals) {
+            json ids = json::array(), lp = json::array(), ent = json::array(), mg = json::array(), sp = json::array();
+            struct Tot { int n = 0, acc = 0, rej = 0; double ent = 0, lp = 0; } tot[2];
+            for (int i = 0; i < n; ++i) {
+                const auto& s = sig[i];
+                ids.push_back(s.token);
+                lp.push_back(s.logprob);
+                ent.push_back(s.entropy);
+                mg.push_back(s.margin);
+                sp.push_back(s.span == 0 ? "thinking" : "answer");
+                Tot& t = tot[s.span == 0 ? 0 : 1];
+                ++t.n;
+                t.ent += s.entropy;
+                t.lp += s.logprob;
+                t.acc += s.drafts_accepted;
+                t.rej += s.drafts_rejected;
+            }
+            auto tj = [](const Tot& t) {
+                return json{{"tokens", t.n},
+                            {"mean_entropy", t.n ? t.ent / t.n : 0.0},
+                            {"mean_logprob", t.n ? t.lp / t.n : 0.0},
+                            {"drafts_accepted", t.acc},
+                            {"drafts_rejected", t.rej}};
+            };
+            const auto h = E.routing_hist();
+            const int L = (int) (h.size() / 2 / 256), X = 256;
+            auto hj = [&](int span) {
+                json a = json::array();
+                for (int l = 0; l < L; ++l) {
+                    json r = json::array();
+                    for (int e = 0; e < X; ++e) r.push_back(h[((size_t) span * L + l) * X + e]);
+                    a.push_back(r);
+                }
+                return a;
+            };
+            j.ruby_signals = {{"tokens", n},
+                              {"token_ids", ids},
+                              {"logprob", lp},
+                              {"entropy", ent},
+                              {"margin", mg},
+                              {"span", sp},
+                              {"spans", {{"thinking", tj(tot[0])}, {"answer", tj(tot[1])}}},
+                              {"routing", {{"layers", L}, {"experts", X}, {"thinking", hj(0)}, {"answer", hj(1)}}}};
+        }
+    }
+
+    // ---- white-box probe readout (--probe-layers): the generated tokens' layer inputs, fp16, base64 per layer
+    static std::string b64(const uint8_t* p, size_t n) {
+        static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string o;
+        o.reserve((n + 2) / 3 * 4);
+        for (size_t i = 0; i < n; i += 3) {
+            const uint32_t v = (uint32_t) p[i] << 16 | (i + 1 < n ? (uint32_t) p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+            o += t[v >> 18 & 63];
+            o += t[v >> 12 & 63];
+            o += i + 1 < n ? t[v >> 6 & 63] : '=';
+            o += i + 2 < n ? t[v & 63] : '=';
+        }
+        return o;
+    }
+    void build_probe(Job& j) {
+        const int n = std::min(E.probe_count(), j.completion_tokens);
+        const auto raw = E.probe_live(n);
+        const int Lp = (int) cfg.probe_layers.size();
+        const size_t ne = n > 0 ? raw.size() / ((size_t) n * Lp) : 0;
+        json data = json::object();
+        for (int k = 0; k < Lp; ++k) {
+            std::vector<uint16_t> lay((size_t) n * ne);
+            for (int i = 0; i < n; ++i)
+                std::copy(raw.begin() + ((size_t) i * Lp + k) * ne, raw.begin() + ((size_t) i * Lp + k + 1) * ne, lay.begin() + (size_t) i * ne);
+            data[std::to_string(cfg.probe_layers[k])] = b64((const uint8_t*) lay.data(), lay.size() * 2);
+        }
+        j.ruby_probe = {{"layers", cfg.probe_layers},
+                        {"dim", (int) ne},
+                        {"tokens", n},
+                        {"dtype", "f16"},
+                        {"what", "row i: the layer's input (after the hyper-connection mix) while the trunk ran generated token i"},
+                        {"data", data}};
+    }
+
+    // ---- white-box snapshots (--snapshots): pinned prefix-cache entries by ID
+    size_t pin_bytes_used() const { return entry_bytes(true); }
+    json pin_json(const std::string& id, const Pin& p) const {
+        return {{"id", id}, {"at", p.at}, {"tokens", p.e->pos}, {"bytes", p.e->fixed.bytes() + (p.e->kv ? p.e->kv->data.size() : 0)},
+                {"kv_on_host", (bool) p.e->kv},
+                {"sampling", {{"temperature", p.smp.temp}, {"top_p", p.smp.top_p}, {"top_k", p.smp.top_k},
+                              {"min_p", p.smp.min_p}, {"seed", p.smp.seed}}}};
+    }
+    void unpin(std::map<std::string, Pin>::iterator it) {
+        it->second.e->pins--;
+        pins_.erase(it);
+    }
+    json do_save(const std::string& at, bool kv_host) {
+        if (!have_last_) throw HttpError(409, "no request has run yet: nothing to snapshot");
+        std::shared_ptr<Entry> e;
+        if (at == "turn_end") {
+            if (idle_.pending) idle_work();   // the session rebuilt to the released reply, its entry added
+            if (!live_ok_) throw HttpError(409, "the session is not at a turn end (the last request was cancelled)");
+            const int p = E.pos();
+            e = find_entry(p, E.history());
+            if (!e) e = add_entry("turn end");
+        } else if (at == "prompt") {
+            const int P = (int) last_toks_.size();
+            e = find_entry(P - 1, last_toks_);
+            if (e && !(e->kv || prefix_of(e->hist, e->pos, dev_))) e = nullptr;
+        } else
+            throw HttpError(400, "at: \"turn_end\" or \"prompt\"");
+        if (!e) throw HttpError(409, "the state at \"" + at + "\" is no longer held");
+        const auto t0 = clk::now();
+        E.flush_saves();   // its snapshot landed in host memory
+        if (kv_host && !e->kv) {   // its KV rows copied off the device now (else: when a request would overwrite them)
+            auto blob = std::make_shared<KvBlob>();
+            E.save_kv(blob->data, e->pos);
+            blob->rows = e->pos;
+            e->kv = blob;
+        }
+        const double ms = since(t0) * 1000;
+        Pin pin;
+        pin.e = e;
+        pin.smp = last_smp_;
+        pin.at = at;
+        pin.seq = ++pin_seq_;
+        const std::string id = "snap_" + rand_hex(12);
+        e->pins++;
+        e->used = ++tick_;
+        pins_[id] = pin;
+        // the cap: the oldest pinned snapshots go first (never the new one)
+        json evicted = json::array();
+        const size_t cap = (size_t) (cfg.snap_gib * 1073741824.0);
+        while (pins_.size() > 1 && ((int) pins_.size() > cfg.snap_max || pin_bytes_used() > cap)) {
+            auto old = pins_.end();
+            for (auto i = pins_.begin(); i != pins_.end(); ++i)
+                if (i->first != id && (old == pins_.end() || i->second.seq < old->second.seq)) old = i;
+            if (old == pins_.end()) break;
+            evicted.push_back(old->first);
+            unpin(old);
+        }
+        evict();
+        json r = pin_json(id, pins_[id]);
+        r["ms"] = ms;
+        r["evicted"] = evicted;
+        if (g_verbose || true)
+            std::fprintf(stderr, "[snapshot] save %s at %s: %d tokens, %.0f MiB, %.2f ms\n", id.c_str(), at.c_str(), e->pos,
+                         r["bytes"].get<double>() / 1048576.0, ms);
+        return r;
+    }
+    json do_load(const std::string& id) {
+        auto it = pins_.find(id);
+        if (it == pins_.end()) throw HttpError(404, "no snapshot " + id + " (unknown, dropped or evicted)");
+        Pin& p = it->second;
+        if (!(p.e->kv || prefix_of(p.e->hist, p.e->pos, dev_))) throw HttpError(409, "snapshot " + id + " lost its KV rows");
+        idle_ = {};   // a pending turn-end rebuild belongs to the state being left
+        const auto t0 = clk::now();
+        restore(*p.e);
+        E.sync();
+        const double ms = since(t0) * 1000;
+        load_smp_ = p.smp;
+        load_smp_pending_ = true;
+        json r = pin_json(id, p);
+        r["ms"] = ms;
+        std::fprintf(stderr, "[snapshot] load %s: %d tokens, %.2f ms\n", id.c_str(), p.e->pos, ms);
+        return r;
+    }
+    json do_drop(const std::string& id) {
+        auto it = pins_.find(id);
+        if (it == pins_.end()) throw HttpError(404, "no snapshot " + id);
+        unpin(it);
+        evict();
+        return {{"id", id}, {"dropped", true}};
+    }
+    json do_list() {
+        json a = json::array();
+        std::vector<std::pair<uint64_t, std::string>> order;
+        for (auto& [id, p] : pins_) order.push_back({p.seq, id});
+        std::sort(order.begin(), order.end());
+        for (auto& [sq, id] : order) a.push_back(pin_json(id, pins_[id]));
+        return {{"snapshots", a}, {"bytes", pin_bytes_used()}, {"max", cfg.snap_max},
+                {"cap_bytes", (size_t) (cfg.snap_gib * 1073741824.0)}};
+    }
+
     struct Idle {
         bool pending = false, rebuild = false;
         std::vector<int32_t> want;
@@ -667,6 +975,12 @@ private:
     bool live_ok_ = false;
     uint64_t tick_ = 0;
     Idle idle_;
+    // white-box snapshots
+    std::map<std::string, Pin> pins_;
+    uint64_t pin_seq_ = 0;
+    ruby::Sampling last_smp_, load_smp_;
+    std::vector<int32_t> last_toks_;
+    bool have_last_ = false, load_smp_pending_ = false;
 };
 
 // ---- request parsing (both APIs to one Job)
@@ -693,14 +1007,28 @@ std::string content_text(const json& c, const char* where) {
 void sampling_common(const json& b, Job& j, const Config& cfg) {
     j.smp = cfg.smp;
     j.smp.seed = rand_seed();
-    if (b.contains("temperature") && b["temperature"].is_number()) j.smp.temp = b["temperature"].get<float>();
-    if (b.contains("top_p") && b["top_p"].is_number()) j.smp.top_p = b["top_p"].get<float>();
-    if (b.contains("top_k") && b["top_k"].is_number()) j.smp.top_k = b["top_k"].get<int>();
-    if (b.contains("min_p") && b["min_p"].is_number()) j.smp.min_p = b["min_p"].get<float>();
-    if (b.contains("seed") && b["seed"].is_number_integer()) j.smp.seed = b["seed"].get<uint64_t>();
+    if (b.contains("temperature") && b["temperature"].is_number()) { j.smp.temp = b["temperature"].get<float>(); j.smp_set |= kSetTemp; }
+    if (b.contains("top_p") && b["top_p"].is_number()) { j.smp.top_p = b["top_p"].get<float>(); j.smp_set |= kSetTopP; }
+    if (b.contains("top_k") && b["top_k"].is_number()) { j.smp.top_k = b["top_k"].get<int>(); j.smp_set |= kSetTopK; }
+    if (b.contains("min_p") && b["min_p"].is_number()) { j.smp.min_p = b["min_p"].get<float>(); j.smp_set |= kSetMinP; }
+    if (b.contains("seed") && b["seed"].is_number_integer()) { j.smp.seed = b["seed"].get<uint64_t>(); j.smp_set |= kSetSeed; }
     if (j.smp.top_k <= 0) j.smp.top_k = 20;   // (the device sampler's candidate list)
     if (j.smp.top_p <= 0 || j.smp.top_p > 1) j.smp.top_p = 1.0f;
     if (j.smp.temp < 0) j.smp.temp = 0;
+}
+
+// white-box signals asked for: "logprobs" / "top_logprobs" (OpenAI), "ruby_signals" (both APIs); need --signals
+void signals_request(const json& b, Job& j, const Config& cfg) {
+    if (b.contains("logprobs") && b["logprobs"].is_boolean()) j.want_logprobs = b["logprobs"].get<bool>();
+    if (b.contains("top_logprobs") && b["top_logprobs"].is_number_integer()) {
+        j.top_logprobs = b["top_logprobs"].get<int>();
+        if (j.top_logprobs < 0 || j.top_logprobs > 20) throw BadRequest("top_logprobs: 0 to 20");
+    }
+    if (b.contains("ruby_signals") && b["ruby_signals"].is_boolean()) j.want_signals = b["ruby_signals"].get<bool>();
+    if (b.contains("ruby_probe") && b["ruby_probe"].is_boolean()) j.want_probe = b["ruby_probe"].get<bool>();
+    if (j.want_probe && cfg.probe_layers.empty()) throw BadRequest("ruby_probe: start ruby-server with --probe-layers");
+    if ((j.want_logprobs || j.want_signals) && !cfg.signals)
+        throw BadRequest("logprobs / ruby_signals: start ruby-server with --signals");
 }
 
 std::string effort_from(const std::string& s, const std::string& dflt) {
@@ -791,6 +1119,7 @@ std::shared_ptr<Job> parse_openai(const json& b, const Config& cfg) {
     }
     j->prompt.effort = eff;
     sampling_common(b, *j, cfg);
+    signals_request(b, *j, cfg);
     j->max_tokens = cfg.max_tokens;
     for (const char* k : {"max_completion_tokens", "max_tokens"})
         if (b.contains(k) && b[k].is_number_integer()) { j->max_tokens = b[k].get<int>(); break; }
@@ -892,6 +1221,7 @@ std::shared_ptr<Job> parse_anthropic(const json& b, const Config& cfg) {
         eff = effort_from(b["output_config"]["effort"], eff);
     j->prompt.effort = eff;
     sampling_common(b, *j, cfg);
+    signals_request(b, *j, cfg);
     j->max_tokens = b.contains("max_tokens") && b["max_tokens"].is_number_integer() ? b["max_tokens"].get<int>() : cfg.max_tokens;
     if (j->max_tokens < 1) throw BadRequest("max_tokens: at least 1");
     if (b.contains("stop_sequences") && b["stop_sequences"].is_array())
@@ -964,7 +1294,7 @@ public:
     void routes(httplib::Server& svr) {
         svr.set_default_headers({{"Access-Control-Allow-Origin", "*"}});
         svr.Options(R"(.*)", [](const httplib::Request& req, httplib::Response& res) {
-            res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
             const std::string h = req.get_header_value("Access-Control-Request-Headers");
             res.set_header("Access-Control-Allow-Headers",
                            h.empty() ? "Authorization, x-api-key, anthropic-version, anthropic-beta, Content-Type" : h);
@@ -1007,6 +1337,35 @@ public:
         svr.Post("/chat/completions", [this](const httplib::Request& q, httplib::Response& r) { chat(q, r, false); });
         svr.Post("/v1/messages", [this](const httplib::Request& q, httplib::Response& r) { chat(q, r, true); });
         svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& q, httplib::Response& r) { count(q, r); });
+        if (cfg.snap_max > 0) {   // white-box snapshots: no routes without --snapshots
+            auto ctl = [this](const httplib::Request& q, httplib::Response& res, const std::function<json()>& f) {
+                if (!authorized(q)) return fail(res, false, 401, "invalid api key", "authentication_error");
+                try {
+                    res.set_content(dump(f()), "application/json");
+                } catch (const HttpError& e) {
+                    fail(res, false, e.status, e.what(), e.status == 404 ? "not_found_error" : "invalid_request_error");
+                } catch (const json::exception& e) {
+                    fail(res, false, 400, std::string("invalid JSON: ") + e.what(), "invalid_request_error");
+                }
+            };
+            svr.Post("/snapshot", [this, ctl](const httplib::Request& q, httplib::Response& r) {
+                ctl(q, r, [&] {
+                    json b = q.body.empty() ? json::object() : json::parse(q.body);
+                    const std::string at = b.contains("at") && b["at"].is_string() ? b["at"].get<std::string>() : "turn_end";
+                    const bool kv = b.contains("kv") && b["kv"].is_boolean() && b["kv"].get<bool>();
+                    return w.snap_save(at, kv);
+                });
+            });
+            svr.Get("/snapshot", [this, ctl](const httplib::Request& q, httplib::Response& r) {
+                ctl(q, r, [&] { return w.snap_list(); });
+            });
+            svr.Post(R"(/snapshot/([A-Za-z0-9_]+)/load)", [this, ctl](const httplib::Request& q, httplib::Response& r) {
+                ctl(q, r, [&] { return w.snap_load(q.matches[1].str()); });
+            });
+            svr.Delete(R"(/snapshot/([A-Za-z0-9_]+))", [this, ctl](const httplib::Request& q, httplib::Response& r) {
+                ctl(q, r, [&] { return w.snap_drop(q.matches[1].str()); });
+            });
+        }
         svr.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
             if (res.status == 404 && res.body.empty())
                 res.set_content(dump(openai_error("no route " + req.method + " " + req.path, "not_found_error")),
@@ -1156,6 +1515,8 @@ private:
                                {"delta", {{"stop_reason", anthropic_stop(*j)},
                                           {"stop_sequence", j->finish == "stop_sequence" ? json(j->stop_seq) : json(nullptr)}}},
                                {"usage", anthropic_usage(*j)}};
+                    if (j->want_signals) md["ruby_signals"] = j->ruby_signals;
+                    if (j->want_probe) md["ruby_probe"] = j->ruby_probe;
                     if (!put(sse("message_delta", md))) return false;
                     if (!put(sse("message_stop", {{"type", "message_stop"}}))) return false;
                 } else {
@@ -1164,6 +1525,9 @@ private:
                     }
                     json fin = chunk(id, model, created, json::object(), openai_finish(*j));
                     fin["timings"] = timings(*j);
+                    if (j->want_logprobs) fin["choices"][0]["logprobs"] = j->logprobs;
+                    if (j->want_signals) fin["ruby_signals"] = j->ruby_signals;
+                    if (j->want_probe) fin["ruby_probe"] = j->ruby_probe;
                     if (!put(sse(fin))) return false;
                     if (usage) {
                         json u = {{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
@@ -1204,9 +1568,13 @@ private:
         json msg = {{"role", "assistant"}, {"content", j.content}};
         if (j.has_reasoning) msg["reasoning_content"] = j.reasoning;
         if (!j.calls.empty()) msg["tool_calls"] = openai_tool_calls(j);
-        return {{"id", id}, {"object", "chat.completion"}, {"created", unix_now()}, {"model", model},
-                {"choices", json::array({{{"index", 0}, {"message", msg}, {"finish_reason", openai_finish(j)}}})},
-                {"usage", openai_usage(j)}, {"timings", timings(j)}};
+        json ch = {{"index", 0}, {"message", msg}, {"finish_reason", openai_finish(j)}};
+        if (j.want_logprobs) ch["logprobs"] = j.logprobs;
+        json r = {{"id", id}, {"object", "chat.completion"}, {"created", unix_now()}, {"model", model},
+                  {"choices", json::array({ch})}, {"usage", openai_usage(j)}, {"timings", timings(j)}};
+        if (j.want_signals) r["ruby_signals"] = j.ruby_signals;
+        if (j.want_probe) r["ruby_probe"] = j.ruby_probe;
+        return r;
     }
     json anthropic_message(const Job& j, const std::string& id, const std::string& model) const {
         json content = json::array();
@@ -1215,10 +1583,13 @@ private:
         if (!j.content.empty() || j.calls.empty()) content.push_back({{"type", "text"}, {"text", j.content}});
         for (size_t i = 0; i < j.calls.size(); ++i)
             content.push_back({{"type", "tool_use"}, {"id", j.calls[i].id}, {"name", j.calls[i].name}, {"input", j.call_args[i]}});
-        return {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", content},
-                {"stop_reason", anthropic_stop(j)},
-                {"stop_sequence", j.finish == "stop_sequence" ? json(j.stop_seq) : json(nullptr)},
-                {"usage", anthropic_usage(j)}};
+        json r = {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", content},
+                  {"stop_reason", anthropic_stop(j)},
+                  {"stop_sequence", j.finish == "stop_sequence" ? json(j.stop_seq) : json(nullptr)},
+                  {"usage", anthropic_usage(j)}};
+        if (j.want_signals) r["ruby_signals"] = j.ruby_signals;
+        if (j.want_probe) r["ruby_probe"] = j.ruby_probe;
+        return r;
     }
 
     Worker& w;
@@ -1255,12 +1626,24 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning-effort") cfg.effort = effort_from(next(), "high");
         else if (a == "--window") W = std::atoi(next().c_str());
         else if (a == "--verbose" || a == "-v") g_verbose = true;
+        else if (a == "--snapshots") cfg.snap_max = std::atoi(next().c_str());
+        else if (a == "--snapshot-gib") cfg.snap_gib = std::atof(next().c_str());
+        else if (a == "--deterministic") cfg.deterministic = true;
+        else if (a == "--signals") cfg.signals = true;
+        else if (a == "--probe-layers") {
+            std::string v = next();
+            for (char& ch : v) if (ch == ',') ch = ' ';
+            std::istringstream is(v);
+            for (int l; is >> l;) cfg.probe_layers.push_back(l);
+        } else if (a == "--probe-tokens") cfg.probe_tokens = std::atoi(next().c_str());
         else if (a == "-h" || a == "--help") {
             std::fprintf(stderr,
                          "usage: ruby-server model.gguf [--host 127.0.0.1] [--port 8080] [--ctx-size 32768] "
                          "[--reserve-gib 1.5] [--profile file] [--alias name] [--api-key key] [--cache-gib 4] "
                          "[--max-tokens 8192] [--temp 1.0] [--top-k 20] [--top-p 0.95] [--min-p 0] "
-                         "[--reasoning-effort high|low|xhigh|off] [--window 3] [--verbose]\n");
+                         "[--reasoning-effort high|low|xhigh|off] [--window 3] [--verbose]\n"
+                         "  white-box (off by default): [--snapshots N] [--snapshot-gib 4] [--deterministic] [--signals]\n"
+                         "                               [--probe-layers 12,20,28] [--probe-tokens 4096]\n");
             return 0;
         } else if (model.empty()) model = a;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
@@ -1319,6 +1702,10 @@ int main(int argc, char** argv) {
         eo.top_k = cfg.smp.top_k;
         eo.top_p = cfg.smp.top_p;
         eo.min_p = cfg.smp.min_p;
+        eo.deterministic = cfg.deterministic;
+        eo.signals = cfg.signals;
+        eo.probe_layers = cfg.probe_layers;
+        eo.probe_tokens = cfg.probe_layers.empty() ? 0 : cfg.probe_tokens;
         ruby::Engine E(m, eo);
         lmark("engine");
         Worker worker(E, tk, cfg);
@@ -1340,6 +1727,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fprintf(stderr, "ruby-server: listening on http://%s:%d (model \"%s\")\n", host.c_str(), port, cfg.alias.c_str());
+        if (cfg.snap_max > 0)
+            std::fprintf(stderr, "ruby-server: white-box snapshots on: up to %d, %.1f GiB host RAM\n", cfg.snap_max, cfg.snap_gib);
+        if (cfg.signals) std::fprintf(stderr, "ruby-server: white-box signals on (logprobs, ruby_signals)\n");
+        if (!cfg.probe_layers.empty())
+            std::fprintf(stderr, "ruby-server: white-box probe readout on: %zu layers, %d tokens a reply\n", cfg.probe_layers.size(),
+                         cfg.probe_tokens);
+        if (cfg.deterministic)
+            std::fprintf(stderr, "ruby-server: white-box deterministic experts on (every expert on the GPU's kernels)\n");
         svr.listen_after_bind();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ruby-server: %s\n", e.what());

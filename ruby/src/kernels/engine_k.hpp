@@ -109,4 +109,37 @@ void pf_end(int* pos, int W, int* commit, cudaStream_t s);
 void loop_ctl(const int* gen, const int* limit, const int* stop, const volatile int* abort, const int* pos, int pos_max,
               cudaGraphConditionalHandle h, cudaStream_t s);
 
+// ---- white-box signals (only with EngineOptions::signals)
+constexpr int kSigK = 20;   // top logprobs kept per position
+// a verify row's distribution (raw logits, temperature 1): log-sum-exp, entropy, the top kSigK logits
+struct SigRow {
+    float lse, ent;
+    int32_t ti[kSigK];
+    float tv[kSigK];
+};
+// one generated token's signals (the mapped ring beside the token ring, same index)
+struct SigTok {
+    int32_t tok;
+    float lp, ent, margin;      // logprob of the token, entropy, top-1 minus top-2 logprob
+    int32_t acc, rej;           // on a window's first token: its drafts accepted / rejected (else 0)
+    int32_t span, pad;          // 0 thinking, 1 answer
+    int32_t ti[kSigK];
+    float tlp[kSigK];
+};
+// the span state: span of the next committed token, of the last one, the </think> token
+struct SigState {
+    int32_t span, last_span, think_end, pad;
+};
+// stats of R rows of logits [R][n] into out[R]
+void sig_stats(const float* logits, int R, int n, SigRow* out, cudaStream_t s);
+// after accept: the window's committed tokens toks[p0+1 .. p0+a] into ring[ring_n - a ..], and the routing of rows
+// 0..a-1 (ids [L][stride] with [R][kx] each) into hist [2][L][nexp] by span
+void sig_commit(const float* logits, int n, const SigRow* rows, const int* toks, const int* p0, const int* a, int W,
+                const volatile int* ring_n, int ring_cap, SigTok* ring, const int* ids, int L, int stride, int kx,
+                int nexp, unsigned* hist, SigState* st, cudaStream_t s);
+// white-box probe readout: after accept, rows 0..a-1 of src [Lp][row_stride][ne] (the chosen layers' inputs) as
+// fp16 into dst [cap][Lp][ne] at ring_n - a - 1 + r (row r ran generated token ring_n - a - 1 + r)
+void probe_commit(const float* src, int Lp, int row_stride, int ne, const int* a, const volatile int* ring_n, int cap,
+                  uint16_t* dst, cudaStream_t s);
+
 }  // namespace ruby::k

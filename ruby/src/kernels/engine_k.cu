@@ -1,5 +1,7 @@
 #include "engine_k.hpp"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -542,6 +544,222 @@ void loop_ctl(const int* gen, const int* limit, const int* stop, const volatile 
               cudaGraphConditionalHandle h, cudaStream_t s) {
     k_loop_ctl<<<1, 1, 0, s>>>(gen, limit, stop, abort, pos, pos_max, h);
     check("loop_ctl");
+}
+
+// ---- white-box signals: each row's log-sum-exp, entropy and top kSigK. Stage 1: kSigParts slices of a row, one
+// pass each (online max / exp-sum / exp-weighted sum, and every thread's top kSigK in registers), merged per warp
+// then per block by warp argmax rounds (no block-wide syncs in the rounds); stage 2: one warp a row merges the slices
+constexpr int kSigParts = 64;
+__device__ float g_sig_m[kSampleRows * kSigParts], g_sig_s[kSampleRows * kSigParts], g_sig_sx[kSampleRows * kSigParts];
+__device__ float g_sig_cv[kSampleRows * kSigParts * kSigK];
+__device__ int g_sig_ci[kSampleRows * kSigParts * kSigK];
+__device__ __forceinline__ bool sig_better(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
+// a thread's sorted top kSigK (registers: constant indices only)
+struct SigTop {
+    float v[kSigK];
+    int i[kSigK];
+    __device__ void init() {
+#pragma unroll
+        for (int k = 0; k < kSigK; ++k) { v[k] = -INFINITY; i[k] = 0x7fffffff; }
+    }
+    __device__ void push(float x, int ix) {
+        if (!sig_better(x, ix, v[kSigK - 1], i[kSigK - 1])) return;
+        v[kSigK - 1] = x;
+        i[kSigK - 1] = ix;
+#pragma unroll
+        for (int k = kSigK - 1; k > 0; --k)
+            if (sig_better(v[k], i[k], v[k - 1], i[k - 1])) {
+                const float tv = v[k]; v[k] = v[k - 1]; v[k - 1] = tv;
+                const int ti = i[k]; i[k] = i[k - 1]; i[k - 1] = ti;
+            }
+    }
+    __device__ void pop() {   // drop the head
+#pragma unroll
+        for (int k = 0; k < kSigK - 1; ++k) { v[k] = v[k + 1]; i[k] = i[k + 1]; }
+        v[kSigK - 1] = -INFINITY;
+        i[kSigK - 1] = 0x7fffffff;
+    }
+};
+// the warp's top kSigK from its lanes' lists, in order, into ov/oi (lane 0 writes)
+__device__ void sig_warp_merge(SigTop& t, float* ov, int* oi) {
+    const int lane = threadIdx.x & 31;
+    for (int k = 0; k < kSigK; ++k) {
+        float v = t.v[0];
+        int i = t.i[0], who = lane;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
+            const int i2 = __shfl_xor_sync(0xffffffffu, i, o), w2 = __shfl_xor_sync(0xffffffffu, who, o);
+            if (sig_better(v2, i2, v, i)) { v = v2; i = i2; who = w2; }
+        }
+        if (lane == 0) { ov[k] = v; oi[k] = i; }
+        if (lane == who) t.pop();
+    }
+}
+__global__ void __launch_bounds__(256) k_sig_part(const float* logits, int n) {
+    const int part = blockIdx.x, r = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* x = logits + (int64_t) r * n;
+    const int lo = (int) ((int64_t) n * part / kSigParts), hi = (int) ((int64_t) n * (part + 1) / kSigParts);
+    float m = -INFINITY, sm = 0.0f, sx = 0.0f;   // online: sm = sum exp(v - m), sx = sum exp(v - m) v
+    SigTop t;
+    t.init();
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) {
+        const float v = x[q];
+        t.push(v, q);
+        if (!(v > -INFINITY)) continue;
+        if (v > m) {
+            const float c = __expf(m - v);
+            sm = sm * c + 1.0f;
+            sx = sx * c + v;
+            m = v;
+        } else {
+            const float e = __expf(v - m);
+            sm += e;
+            sx += e * v;
+        }
+    }
+    // the block's (m, sm, sx): per warp, then across warps
+    for (int o = 16; o > 0; o >>= 1) {
+        const float m2 = __shfl_xor_sync(0xffffffffu, m, o), s2 = __shfl_xor_sync(0xffffffffu, sm, o),
+                    x2 = __shfl_xor_sync(0xffffffffu, sx, o);
+        const float M = fmaxf(m, m2);
+        const float c1 = m > -INFINITY ? __expf(m - M) : 0.0f, c2 = m2 > -INFINITY ? __expf(m2 - M) : 0.0f;
+        sm = sm * c1 + s2 * c2;
+        sx = sx * c1 + x2 * c2;
+        m = M;
+    }
+    __shared__ float wm[8], ws[8], wx[8];
+    __shared__ float cv[8 * kSigK];
+    __shared__ int ci[8 * kSigK];
+    if (lane == 0) { wm[warp] = m; ws[warp] = sm; wx[warp] = sx; }
+    sig_warp_merge(t, cv + warp * kSigK, ci + warp * kSigK);
+    __syncthreads();
+    if (warp != 0) return;
+    const int nw = (int) (blockDim.x >> 5);
+    SigTop u;
+    u.init();
+    for (int q = lane; q < nw * kSigK; q += 32) u.push(cv[q], ci[q]);
+    const int o = r * kSigParts + part;
+    sig_warp_merge(u, g_sig_cv + (int64_t) o * kSigK, g_sig_ci + (int64_t) o * kSigK);
+    if (lane == 0) {
+        float M = -INFINITY;
+        for (int w = 0; w < nw; ++w) M = fmaxf(M, wm[w]);
+        float S = 0.0f, SX = 0.0f;
+        for (int w = 0; w < nw; ++w)
+            if (wm[w] > -INFINITY) { const float c = __expf(wm[w] - M); S += ws[w] * c; SX += wx[w] * c; }
+        g_sig_m[o] = M;
+        g_sig_s[o] = S;
+        g_sig_sx[o] = SX;
+    }
+}
+__global__ void __launch_bounds__(256) k_sig_fin(SigRow* out) {
+    const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* v0 = g_sig_cv + (int64_t) r * kSigParts * kSigK;
+    const int* i0 = g_sig_ci + (int64_t) r * kSigParts * kSigK;
+    __shared__ float cv[8 * kSigK];
+    __shared__ int ci[8 * kSigK];
+    SigTop u;
+    u.init();
+    for (int q = threadIdx.x; q < kSigParts * kSigK; q += blockDim.x) u.push(v0[q], i0[q]);
+    sig_warp_merge(u, cv + warp * kSigK, ci + warp * kSigK);
+    __syncthreads();
+    if (warp != 0) return;
+    u.init();
+    for (int q = lane; q < (int) (blockDim.x >> 5) * kSigK; q += 32) u.push(cv[q], ci[q]);
+    __shared__ float tv[kSigK];
+    __shared__ int ti[kSigK];
+    sig_warp_merge(u, tv, ti);
+    if (lane != 0) return;
+    float M = -INFINITY;
+    for (int p = 0; p < kSigParts; ++p) M = fmaxf(M, g_sig_m[r * kSigParts + p]);
+    double S = 0.0, SX = 0.0;
+    for (int p = 0; p < kSigParts; ++p) {
+        const float pm = g_sig_m[r * kSigParts + p];
+        if (pm == -INFINITY) continue;
+        const double f = exp((double) pm - (double) M);
+        S += f * g_sig_s[r * kSigParts + p];
+        SX += f * g_sig_sx[r * kSigParts + p];
+    }
+    SigRow& o = out[r];
+    const double lse = (double) M + log(S);
+    o.lse = (float) lse;
+    o.ent = (float) (lse - SX / S);
+    for (int k = 0; k < kSigK; ++k) { o.ti[k] = ti[k]; o.tv[k] = tv[k]; }
+}
+void sig_stats(const float* logits, int R, int n, SigRow* out, cudaStream_t s) {
+    if (R > kSampleRows) throw std::runtime_error("sig_stats: too many rows");
+    k_sig_part<<<dim3(kSigParts, R), 256, 0, s>>>(logits, n);
+    k_sig_fin<<<R, 256, 0, s>>>(out);
+    check("sig_stats");
+}
+__global__ void k_sig_commit(const float* logits, int n, const SigRow* rows, const int* toks, const int* p0p, const int* ap,
+                             int W, const volatile int* ring_n, int ring_cap, SigTok* ring, const int* ids, int L,
+                             int stride, int kx, int nexp, unsigned* hist, SigState* st) {
+    const int a = *ap, p0 = *p0p;
+    __shared__ int rspan[8];
+    if (threadIdx.x == 0) {
+        int span = st->span;
+        rspan[0] = st->last_span;   // row 0's input: the token committed before this window
+        const int n0 = *ring_n - a;
+        for (int t = 1; t <= a; ++t) {
+            const int tok = toks[p0 + t], row = t - 1;
+            const SigRow& R = rows[row];
+            if (t < 8) rspan[t] = span;
+            const int idx = n0 + t - 1;
+            if (idx >= 0 && idx < ring_cap) {
+                SigTok& g = ring[idx];
+                g.tok = tok;
+                g.lp = logits[(int64_t) row * n + tok] - R.lse;
+                g.ent = R.ent;
+                g.margin = R.tv[0] - R.tv[1];
+                g.acc = t == 1 ? a - 1 : 0;
+                g.rej = t == 1 ? W - a : 0;
+                g.span = span;
+                g.pad = 0;
+                for (int k = 0; k < kSigK; ++k) { g.ti[k] = R.ti[k]; g.tlp[k] = R.tv[k] - R.lse; }
+            }
+            st->last_span = span;
+            if (tok == st->think_end) span = 1;
+        }
+        st->span = span;
+    }
+    __syncthreads();
+    const int total = a * L * kx;
+    for (int q = threadIdx.x; q < total; q += blockDim.x) {
+        const int r = q / (L * kx), l = (q / kx) % L, s = q % kx;
+        const int e = ids[(int64_t) l * stride + r * kx + s];
+        if (e >= 0 && e < nexp) atomicAdd(&hist[((int64_t) rspan[r] * L + l) * nexp + e], 1u);
+    }
+}
+void sig_commit(const float* logits, int n, const SigRow* rows, const int* toks, const int* p0, const int* a, int W,
+                const volatile int* ring_n, int ring_cap, SigTok* ring, const int* ids, int L, int stride, int kx,
+                int nexp, unsigned* hist, SigState* st, cudaStream_t s) {
+    k_sig_commit<<<1, 256, 0, s>>>(logits, n, rows, toks, p0, a, W, ring_n, ring_cap, ring, ids, L, stride, kx, nexp, hist, st);
+    check("sig_commit");
+}
+
+__global__ void k_probe_commit(const float* src, int Lp, int row_stride, int ne, const int* ap, const volatile int* ring_n,
+                               int cap, uint16_t* dst) {
+    const int a = *ap, r = blockIdx.y, l = blockIdx.z;
+    if (r >= a) return;
+    const int idx = *ring_n - a - 1 + r;
+    if (idx < 0 || idx >= cap) return;
+    const float* x = src + ((int64_t) l * row_stride + r) * ne;
+    uint4* y = (uint4*) (dst + ((int64_t) idx * Lp + l) * ne);   // (ne % 8 == 0: 16-byte stores)
+    for (int i = threadIdx.x; i < ne / 8; i += blockDim.x) {
+        const float4 p = ((const float4*) x)[2 * i], q = ((const float4*) x)[2 * i + 1];
+        uint4 o;
+        o.x = (uint32_t) __half_as_ushort(__float2half(p.x)) | (uint32_t) __half_as_ushort(__float2half(p.y)) << 16;
+        o.y = (uint32_t) __half_as_ushort(__float2half(p.z)) | (uint32_t) __half_as_ushort(__float2half(p.w)) << 16;
+        o.z = (uint32_t) __half_as_ushort(__float2half(q.x)) | (uint32_t) __half_as_ushort(__float2half(q.y)) << 16;
+        o.w = (uint32_t) __half_as_ushort(__float2half(q.z)) | (uint32_t) __half_as_ushort(__float2half(q.w)) << 16;
+        y[i] = o;
+    }
+}
+void probe_commit(const float* src, int Lp, int row_stride, int ne, const int* a, const volatile int* ring_n, int cap,
+                  uint16_t* dst, cudaStream_t s) {
+    if (ne % 8) throw std::runtime_error("probe_commit: rows must be a multiple of 8 floats");
+    k_probe_commit<<<dim3(1, row_stride, Lp), 256, 0, s>>>(src, Lp, row_stride, ne, a, ring_n, cap, dst);
+    check("probe_commit");
 }
 
 }  // namespace ruby::k

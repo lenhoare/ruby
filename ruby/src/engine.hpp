@@ -40,6 +40,27 @@ struct EngineOptions {
     float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
     int top_k = 20;
     uint64_t seed = 1;
+    // white-box (off by default): every routed expert computed by the GPU's kernels (a miss streamed over PCIe
+    // instead of run on the CPU), so the output does not depend on which experts happen to be resident: a state
+    // restored from a snapshot continues exactly as it did the first time. Slower; W <= 3.
+    bool deterministic = false;
+    // white-box (off by default): per generated token its logprob, entropy, top-2 margin and top logprobs, each
+    // window's accepted / rejected drafts, and the routing histogram, by span (thinking / answer)
+    bool signals = false;
+    // white-box probe readout (off by default): the chosen trunk layers' inputs (after the hyper-connection mix,
+    // n_embd floats a row) kept per verify (probe_row, with on_row); probe_tokens > 0: also each generated token's
+    // rows as fp16 in a mapped ring of that many tokens (probe_live)
+    std::vector<int> probe_layers;
+    int probe_tokens = 0;
+};
+
+// one generated token's signals (EngineOptions::signals)
+struct TokenSignal {
+    int32_t token = 0;
+    float logprob = 0, entropy = 0, margin = 0;   // raw distribution (temperature 1), nats
+    int drafts_accepted = 0, drafts_rejected = 0;   // on the first token of each verify window (else 0)
+    int span = 1;                                   // 0 thinking, 1 answer
+    std::vector<std::pair<int32_t, float>> top;     // top logprobs, most probable first
 };
 
 // sampling settings that can change between generations (set_sampling): temp 0 = greedy (argmax)
@@ -124,7 +145,23 @@ public:
     // each window token of the last verify ran on the CPU, per layer
     std::vector<int32_t> window() const;
     std::vector<float> window_logits(int t) const;
-    const std::vector<std::vector<std::vector<int>>>& last_cpu() const;   // the tokens generated so far, in order (from the mapped ring)
+    const std::vector<std::vector<std::vector<int>>>& last_cpu() const;
+    // white-box signals (EngineOptions::signals): signals_begin after extend and before generating (the span state:
+    // the reply starts inside its reasoning or not; the routing histogram zeroed); then per generated token
+    // (generated()'s order, after wait()), and the histogram of routed experts [2 spans][n_layer][n_expert] over
+    // the tokens the trunk ran this generation
+    bool signals_on() const;
+    void signals_begin(int32_t think_end, bool in_thinking);
+    std::vector<TokenSignal> signals(int n_top) const;
+    std::vector<uint32_t> routing_hist() const;
+    // white-box probes (EngineOptions::probe_layers): the last verify's row of probe layer k (its index in
+    // probe_layers), as floats; with on_row (called beside on_logits: eager passes and rounds, and like on_logits it
+    // needs eager prefill) for each committed position. probe_live: the generated tokens' rows, [n][layers][n_embd]
+    // fp16 (row i: the layer inputs while the trunk ran generated token i), n = probe_count()
+    std::vector<float> probe_row(int k, int row) const;
+    int probe_count() const;
+    std::vector<uint16_t> probe_live(int n) const;
+    std::function<void(int, int)> on_row;   // (position, row of the last verify)   // the tokens generated so far, in order (from the mapped ring)
     // tests: called with (position, device logits row) for each committed position, prefill and rounds (eager only)
     std::function<void(int, const float*)> on_logits;
 

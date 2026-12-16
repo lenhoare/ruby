@@ -3,11 +3,21 @@
 //
 // Usage: ruby-engine model.gguf (-p text | --tokens-file f) [-n 64] [--window 3] [--profile file] [--expert-gib G]
 //                    [--no-ref] [--lockstep] [--mode eager|graph|while] [--spin]
+//                    white-box (off by default): [--signals] [--signals-check] [--deterministic]
+//                    [--dump-layers 12,20,28 --dump-out file [--dump-every N] [--dump-check]]
+// --dump-layers (eager): the chosen trunk layers' inputs (after the hyper-connection mix) at every committed
+// position (prompt and generated; with --dump-every N, positions divisible by N) to --dump-out as records of
+// int32 position, int32 token, [layers][n_embd] fp16 (a .json beside it says so). --dump-check: the dumped prompt
+// rows against the reference forward pass's (run with RUBY_TC=0 for an exact engine)
+// --signals-check (eager): every generated token's signals (logprob, entropy, margin, top-5, drafts) against the
+// same quantities computed on the host in double precision from the committed logits rows
 // --lockstep (eager): the engine's expert dispatch is dynamic (the policy streams and swaps experts, so which ones the
 // CPU computes changes with history); instead of step() decoding the reference replays every round with verify(),
 // running on the CPU exactly the experts the engine did, and every committed row must be byte-identical.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -28,6 +38,44 @@
 #include "../src/tokenizer.hpp"
 
 namespace {
+uint16_t to_half(float f) {   // IEEE fp16, round to nearest even
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffffu;
+    if (((x >> 23) & 0xff) == 0xff) return (uint16_t) (sign | 0x7c00u | (m ? 0x200u : 0));
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const int sh = 14 - e;
+        uint32_t hm = m >> sh;
+        const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (hm & 1))) ++hm;
+        return (uint16_t) (sign | hm);
+    }
+    uint32_t h = sign | ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) ++h;
+    return (uint16_t) h;
+}
+float from_half(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1f, m = h & 0x3ffu, x;
+    if (e == 0) {
+        if (!m) x = sign;
+        else {
+            e = 127 - 15 + 1;
+            while (!(m & 0x400u)) { m <<= 1; --e; }
+            x = sign | (e << 23) | ((m & 0x3ffu) << 13);
+        }
+    } else if (e == 31) x = sign | 0x7f800000u | (m << 13);
+    else x = sign | ((e + 127 - 15) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
 uint64_t fnv(const std::vector<float>& v) {
     uint64_t h = 1469598103934665603ull;
     const auto* b = (const unsigned char*) v.data();
@@ -56,6 +104,11 @@ int main(int argc, char** argv) {
     int top_k = 20;
     unsigned long long seed = 1;
     bool show = false, eos_stop = true, chat = false, no_think = false;
+    bool signals = false, signals_check = false, deterministic = false;
+    std::vector<int> dump_layers;
+    std::string dump_out;
+    int dump_every = 1;
+    bool dump_check = false, probe_live = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -88,6 +141,18 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") top_k = std::atoi(next().c_str());
         else if (a == "--top-p") top_p = (float) std::atof(next().c_str());
         else if (a == "--seed") seed = std::strtoull(next().c_str(), nullptr, 10);
+        else if (a == "--signals") signals = true;
+        else if (a == "--signals-check") signals = signals_check = true;
+        else if (a == "--deterministic") deterministic = true;
+        else if (a == "--dump-layers") {
+            std::string v = next();
+            for (char& ch : v) if (ch == ',') ch = ' ';
+            std::istringstream is(v);
+            for (int l; is >> l;) dump_layers.push_back(l);
+        } else if (a == "--dump-out") dump_out = next();
+        else if (a == "--dump-every") dump_every = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--dump-check") dump_check = true;
+        else if (a == "--probe-live") probe_live = true;   // (benchmarks) the live probe ring for --dump-layers, no dump
         else if (model.empty()) model = a;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
@@ -166,6 +231,15 @@ int main(int argc, char** argv) {
         eo.top_k = top_k;
         eo.top_p = top_p;
         eo.seed = seed;
+        eo.signals = signals;
+        eo.deterministic = deterministic;
+        eo.probe_layers = dump_layers;
+        if (probe_live) eo.probe_tokens = n_gen + 16;
+        if (!dump_layers.empty() && !probe_live && (dump_out.empty() || mode != "eager")) {
+            std::fprintf(stderr, "--dump-layers needs --dump-out and --mode eager\n");
+            return 2;
+        }
+        if (signals_check && mode != "eager") { std::fprintf(stderr, "--signals-check needs --mode eager\n"); return 2; }
         if (temp > 0.0f && (ref || lockstep)) {
             std::fprintf(stderr, "sampling: the reference checks are greedy; use --no-ref without --lockstep\n");
             return 2;
@@ -237,9 +311,32 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        // --signals-check: the committed logits rows of the generated positions, kept on the host
+        std::map<int, std::vector<float>> srows;
+        if (signals_check) E.on_logits = [&, cb = E.on_logits](int pos, const float* dev) {
+            if (pos >= P - 1) {
+                std::vector<float> v(nv);
+                cudaMemcpy(v.data(), dev, (size_t) nv * 4, cudaMemcpyDeviceToHost);
+                srows[pos] = std::move(v);
+            }
+            if (cb) cb(pos, dev);
+        };
+        // --dump-layers: the chosen layers' rows at each committed position (fp16), from on_row
+        std::map<int, std::vector<uint16_t>> drows;
+        if (!dump_layers.empty() && !probe_live) {
+            if (!E.on_logits) E.on_logits = [](int, const float*) {};   // (eager prefill: every pass through verify)
+            E.on_row = [&](int pos, int row) {
+                if (pos % dump_every) return;
+                std::vector<uint16_t> r;
+                for (int k = 0; k < (int) dump_layers.size(); ++k)
+                    for (float v : E.probe_row(k, row)) r.push_back(to_half(v));
+                drows[pos] = std::move(r);
+            };
+        }
         auto t0 = clk::now();
         E.prefill(toks);
         const double t_pre = since(t0);
+        if (signals) E.signals_begin(-1, false);
         // RUBY_XBENCH=n1,n2,...[:reps]: after the prefill, time extends of n tokens (the file's next tokens), each from
         // the same restored state (a snapshot of the session: the server's cached-turn case), then exit
         if (const char* xb = std::getenv("RUBY_XBENCH")) {
@@ -340,6 +437,106 @@ int main(int argc, char** argv) {
             if (const char* f = std::getenv("RUBY_GEN_OUT")) {   // the token ids, one a line
                 if (std::FILE* o = std::fopen(f, "w")) { for (int i = 0; i < ng; ++i) std::fprintf(o, "%d\n", gen[i]); std::fclose(o); }
             }
+        }
+        if (!dump_layers.empty() && !probe_live) {
+            const int ne = m.hp().n_embd, Lp = (int) dump_layers.size();
+            const auto hist = E.history();
+            std::FILE* f = std::fopen(dump_out.c_str(), "wb");
+            if (!f) throw std::runtime_error("cannot write " + dump_out);
+            for (const auto& [q, r] : drows) {
+                const int32_t hdr[2] = {q, q < (int) hist.size() ? hist[q] : -1};
+                std::fwrite(hdr, 4, 2, f);
+                std::fwrite(r.data(), 2, r.size(), f);
+            }
+            std::fclose(f);
+            if (std::FILE* j = std::fopen((dump_out + ".json").c_str(), "w")) {
+                std::fprintf(j, "{\"format\": \"records of int32 position, int32 token, then [layers][dim] fp16, little-endian\", "
+                                "\"what\": \"each layer's input after the hyper-connection mix (hc_mixed)\", \"layers\": [");
+                for (int k = 0; k < Lp; ++k) std::fprintf(j, "%s%d", k ? ", " : "", dump_layers[k]);
+                std::fprintf(j, "], \"dim\": %d, \"records\": %zu, \"record_bytes\": %d, \"every\": %d, \"prompt_tokens\": %d}\n",
+                             ne, drows.size(), 8 + Lp * ne * 2, dump_every, P);
+                std::fclose(j);
+            }
+            std::printf("dump: %zu positions x %d layers to %s (%.1f MiB)\n", drows.size(), Lp, dump_out.c_str(),
+                        drows.size() * (8.0 + Lp * ne * 2) / 1048576.0);
+            if (dump_check) {   // the prompt's rows against the reference's windows (the engine's passes), every
+                                // expert on the GPU as in --deterministic (exact with RUBY_TC=0)
+                ruby::Forward F(m, ruby::Numerics::Llama, ctx, 6);
+                static const std::vector<std::vector<std::vector<int>>> none(m.hp().n_layer_all, std::vector<std::vector<int>>(8));
+                std::map<std::string, int> want;
+                for (int k = 0; k < Lp; ++k) want["hc_mixed_w-" + std::to_string(dump_layers[k])] = k;
+                std::vector<std::vector<std::vector<float>>> gotw(Lp, std::vector<std::vector<float>>(8));
+                F.probe = [&](const std::string& name, int occ, const float* dev, int64_t n) {
+                    auto it = want.find(name);
+                    if (it == want.end() || occ < 0 || occ >= 8) return;
+                    auto& g = gotw[it->second][occ];
+                    g.resize((size_t) n);
+                    cudaMemcpy(g.data(), dev, (size_t) n * 4, cudaMemcpyDeviceToHost);
+                };
+                double worst = 0;
+                int checked = 0;
+                const int upto = std::min(P, 258) / W * W;
+                for (int q0 = 0; q0 < upto; q0 += W) {
+                    F.force_cpu = &none;
+                    F.verify(toks.data() + q0, W);
+                    F.commit(W);
+                    F.force_cpu = nullptr;
+                    for (int t = 0; t < W; ++t) {
+                        auto it = drows.find(q0 + t);
+                        if (it == drows.end()) continue;
+                        for (int k = 0; k < Lp; ++k) {
+                            const std::vector<float>& ref_row = gotw[k][t];
+                            double mx = 1e-6, err = 0;
+                            for (int i = 0; i < ne; ++i) mx = std::max(mx, (double) std::abs(ref_row[i]));
+                            for (int i = 0; i < ne; ++i)
+                                err = std::max(err, (double) std::abs(from_half(it->second[(size_t) k * ne + i]) - ref_row[i]));
+                            worst = std::max(worst, err / mx);
+                        }
+                        ++checked;
+                    }
+                }
+                const bool ok = checked > 0 && worst < 2e-3;
+                std::printf("dump-check: %d prompt positions x %d layers vs the reference: worst |err| / max|row| %.2e => %s\n",
+                            checked, Lp, worst, ok ? "PASS" : "FAIL");
+                if (!ok) return 1;
+            }
+        }
+        if (signals_check) {
+            const auto sg = E.signals(5);
+            const int n = std::min<int>(ng, (int) sg.size());
+            double elp = 0, eent = 0, emg = 0;
+            int top_bad = 0, missing = 0, tok_bad = 0, acc = 0, rej = 0;
+            for (int i = 0; i < n; ++i) {
+                auto it = srows.find(P - 1 + i);   // the row that predicted generated token i
+                if (it == srows.end()) { ++missing; continue; }
+                const auto& x = it->second;
+                double M = -1e300;
+                for (float v : x) M = std::max(M, (double) v);
+                double S = 0, SX = 0;
+                for (float v : x) { const double e = std::exp((double) v - M); S += e; SX += e * v; }
+                const double lse = M + std::log(S), ent = lse - SX / S;
+                std::vector<int> idx(x.size());
+                for (size_t q = 0; q < idx.size(); ++q) idx[q] = (int) q;
+                std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(), [&](int a, int b) { return x[a] > x[b] || (x[a] == x[b] && a < b); });
+                const auto& s = sg[i];
+                if (s.token != gen[i]) ++tok_bad;
+                elp = std::max(elp, std::abs(s.logprob - (x[gen[i]] - lse)));
+                eent = std::max(eent, std::abs(s.entropy - ent));
+                emg = std::max(emg, std::abs(s.margin - ((double) x[idx[0]] - x[idx[1]])));
+                for (int k = 0; k < 5; ++k)
+                    if (s.top[k].first != idx[k] || std::abs(s.top[k].second - (x[idx[k]] - lse)) > 1e-3) { ++top_bad; break; }
+                acc += s.drafts_accepted;
+                rej += s.drafts_rejected;
+            }
+            // every round after the first token: drafts W-1 = accepted + rejected; accepted = tokens - 1 - rounds
+            const int r_used = rounds;
+            const bool counts_ok = acc + rej == r_used * (W - 1) && acc == (int) gen.size() - 1 - r_used;
+            const bool ok = missing == 0 && tok_bad == 0 && top_bad == 0 && elp < 2e-3 && eent < 2e-3 && emg < 1e-4 && counts_ok;
+            std::printf("signals-check: %d tokens; max |err| logprob %.2e entropy %.2e margin %.2e; top-5 mismatches %d; "
+                        "token mismatches %d; missing rows %d; drafts accepted %d rejected %d over %d rounds (%s) => %s\n",
+                        n, elp, eent, emg, top_bad, tok_bad, missing, acc, rej, r_used, counts_ok ? "consistent" : "INCONSISTENT",
+                        ok ? "PASS" : "FAIL");
+            if (!ok) return 1;
         }
         if (!rounds) rounds = 1;
         std::printf("engine %s W=%d: prefill %d tokens %.2f s; %d rounds %.2f s (%.1f ms/round eager, reference kernels); "
