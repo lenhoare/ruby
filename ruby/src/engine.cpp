@@ -1756,6 +1756,17 @@ struct Engine::Impl {
 Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl>(m, o)) {
     Impl& E = *I;
     const HParams& hp = m.hp();
+    static const bool llog = std::getenv("RUBY_LOAD_LOG") != nullptr;
+    auto lt = std::chrono::steady_clock::now();
+    auto lmark = [&](const char* w) {
+        if (!llog) return;
+        static const bool lsync = std::atoi(std::getenv("RUBY_LOAD_LOG")) > 1;
+        if (lsync) cudaDeviceSynchronize();
+        const auto n = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[load] engine %s %.0f ms\n", w, std::chrono::duration<double, std::milli>(n - lt).count());
+        lt = n;
+    };
+    lmark("impl");
     if (o.W < 2 || o.W > kMaxW) throw std::runtime_error("engine: W must be 2..4");
     if (hp.n_layer_all <= hp.n_layer) throw std::runtime_error("engine: the model has no MTP layer");
     ck(cudaStreamCreateWithFlags(&E.st, cudaStreamNonBlocking), "stream");
@@ -1878,6 +1889,7 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
     E.pt_off = 0;
     E.prow_off = al((size_t) (hp.ple_ngram - 1 + kMaxW) * 4);
     E.ple_box = E.box(E.prow_off + al((size_t) kMaxW * hp.ple_heads * E.ple_prb));
+    lmark("buffers+boxes");
     // pin every trunk expert in place: register the mapped GGUF ranges holding them (read-only, device-mapped)
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1894,6 +1906,33 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
         for (const auto& r : rg)
             if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
             else merged.push_back(r);
+        // fault the pages in from several threads first: the driver locks them on its next CUDA call (measured
+        // 2.9 s single-threaded -> 0.6 s here + 1.5 s lock with 8 threads); RUBY_PREFAULT=0: off
+        static const int pft = std::getenv("RUBY_PREFAULT") ? std::atoi(std::getenv("RUBY_PREFAULT")) : 8;
+        if (pft > 0) {
+            uint64_t all = 0;
+            for (const auto& r : merged) all += r.second - r.first;
+            std::atomic<uint64_t> next{0};
+            const uint64_t step = 64ull << 20;
+            std::vector<std::thread> th;
+            for (int t = 0; t < pft; ++t)
+                th.emplace_back([&] {
+                    volatile uint8_t sink = 0;
+                    for (uint64_t at; (at = next.fetch_add(step)) < all;) {
+                        uint64_t off = at;   // the merged range holding byte 'at' of the concatenation
+                        for (const auto& r : merged) {
+                            const uint64_t n = r.second - r.first;
+                            if (off >= n) { off -= n; continue; }
+                            const uint8_t* p0 = (const uint8_t*) r.first + off;
+                            const uint64_t len = std::min<uint64_t>(step, n - off);
+                            for (uint64_t i = 0; i < len; i += 4096) sink ^= p0[i];
+                            break;
+                        }
+                    }
+                    (void) sink;
+                });
+            for (auto& t : th) t.join();
+        }
         uint64_t total = 0;
         for (const auto& r : merged) {
             void* d;
@@ -1906,6 +1945,7 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
         std::fprintf(stderr, "engine: %.2f GiB of experts pinned in place (%zu ranges, %.1f s)\n", total / 1073741824.0,
                      merged.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
+    lmark("register");
     // the policy: slot s = the s-th trunk expert the model placed in the arena, in placement order
     {
         Ranking pr;
@@ -1942,6 +1982,7 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
         E.fetch_area = (char*) E.keep<char>((int64_t) E.fetch_stride * Impl::kFetchMax);
         E.last_cpu.assign(hp.n_layer, std::vector<std::vector<int>>(kMaxW));
     }
+    lmark("policy");
     if (o.draft_vocab > 0) {
         std::vector<int> ids;
         if (!o.draft_vocab_file.empty()) {
@@ -1970,7 +2011,9 @@ Engine::Engine(const Model& m, const EngineOptions& o) : I(std::make_unique<Impl
     }
     if (!o.route_dump.empty() && !(E.rdump = std::fopen(o.route_dump.c_str(), "w")))
         throw std::runtime_error("engine: cannot write " + o.route_dump);
+    lmark("draft");
     E.pool = std::make_unique<cpu::ExpertPool>(o.cpu_threads);
+    lmark("pool");
     // RUBY_PRIO: 1 = coordinator, PLE and pool threads at THREAD_PRIORITY_HIGHEST; 2 = also HIGH_PRIORITY_CLASS
     const char* pe = std::getenv("RUBY_PRIO");
     const int prio = pe ? std::atoi(pe) : 0;

@@ -440,3 +440,32 @@ ruby-server prefill fixes (after the M5 smoke test; -c 65536, 127.0.0.1:8080)
   turn 2 TTFT 0.29 s (was 0.52-0.57); its "tool result turn" FAIL is the known no-reasoning-echo test artifact
 - cached turns: snapshot hit + 1 token 0.03-0.06 s; 15-30 new tokens 0.15-0.24 s (was ~0.5); 45-90 new 0.27-0.38 s
 - RUBY_TC=0 lockstep 0 differ (306); RUBY_DEC_FAST=0 logit hash 6fb90ab9d0b5cfeb unchanged
+
+Items 3/4/5 (2026-12-15)
+- item 4, CPU pool barrier: parallel() waited for every worker to check in (busy_ == 0), so one descheduled worker
+  stalled the layer. Now a generation-tagged claim counter: workers claim indices only for their job, parallel()
+  waits for done_ == n (RUBY_POOL_OLD=1: old). Clean machine: no change (2k 16.25 vs 16.22 ms/window, 32k 17.67 vs
+  17.71). Under 6 CPU-burning processes, 8k ctx: old 59.8-67.8 ms/window (39-44 tok/s, box ack 5.5-6.3 ms/window),
+  new 19.4-20.5 ms/window (129-137 tok/s, ack 0.06-0.10). Bit-exact (hash 6fb90ab9d0b5cfeb, lockstep 0 differ).
+- item 5, load: ruby-server 6.2 s -> 5.3 s. RUBY_LOAD_LOG=1|2 phase log. The 2.7 s "draft" phase was the driver
+  locking the 11.3 GiB of registered expert pages on the next CUDA call; RUBY_PREFAULT=8 threads touch the pages
+  first (0.6 s) and the lock drops to ~1.5 s. Draft head gathered on the device (no host page faults).
+  Remaining: model 2.3 s (weights 0.6, arena 6.3 GiB 1.7 s via a single-thread pinned double buffer), tokenizer
+  0.4 s, buffers 0.55 s, page lock ~1.5 s.
+- item 3, price of misses (2k ctx, arena shrunk with --reserve-gib; ms/window): 99.2% routed resident 16.2,
+  96.3% 16.5, 92.7% (= 64k) 17.3, 86.0% 19.0. Misses cost ~1.1 ms/window at 64k (of the 2.7 ms 2k->64k gap; the
+  rest is attention/QSA), ~0 at 2k. A CPU-only guess (the agreed rule) can hide only part of the 1.1 ms.
+
+Item 6 (short cached extends below ~0.1 s) - investigated, not achieved (2026-12-15)
+- RUBY_XBENCH (ruby-engine): extends of n tokens from a restored snapshot after a 2000-token prefill, ctx 32768.
+  Graph of 3-token passes ~4.6 ms/token (12 tok 58-65 ms, 20 tok 97, 30 tok 139, 45 tok 207); wide ~1 ms/token over a
+  ~125 ms fixed cost (12 tok 93-104, 30 tok 140, 45 tok 172, 96 tok 220). Crossover ~30-45: RUBY_WIDE_MIN=48 kept.
+- nsys of one 30-token wide extend: 131 ms span, GPU busy 79 ms (60%), 4617 launches (59 ms of launch API time),
+  k_mmq 45.7 ms. The "PLE gather 26 ms" in RUBY_WIDE_LOG is cumulative from the first prefill (real gather 0.4 ms).
+- Tried and REMOVED (no gain): missing experts on the CPU for short wide chunks (CSR without them, helper thread,
+  GPU waits on a mapped counter): 2k ctx 33 CPU jobs (misses are rare at 99% residency), 20k ctx ~300 jobs in ~27 ms
+  fully overlapped: wide time unchanged (190 ms at 96 tok either way). Mat-vec experts instead of MMQ below 64/128/512
+  rows: no gain. Conclusion: short wide extends are launch-bound; the next step would be CUDA graphs over the wide
+  path (keyed by chunk shape), est. 30-token extend 140 -> ~85 ms.
+- Item 7: diagnostics kept (opt-in, free when off), documented in ENV.md. Draft-head device gather reverted
+  (neutral: the load time was the page lock).

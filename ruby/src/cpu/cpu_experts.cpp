@@ -123,6 +123,7 @@ void pin_to(int logical) {
 }  // namespace
 
 ExpertPool::ExpertPool(int n_threads, bool pin) : pin_(pin) {
+    old_barrier_ = std::getenv("RUBY_POOL_OLD") && std::atoi(std::getenv("RUBY_POOL_OLD")) != 0;
     // worker i runs on physical core i (either of its hyperthreads, so the OS can still move it off a logical
     // processor something else wants), at raised priority; core 0 is left to the caller and the host threads
     const std::vector<uint64_t> cores = pin ? core_masks() : std::vector<uint64_t>{};
@@ -160,6 +161,7 @@ void ExpertPool::worker() {
 #endif
         const std::function<void(int64_t)>* job;
         int64_t n;
+        uint32_t jg;
         while (spin_.load(std::memory_order_relaxed) && gen_.load(std::memory_order_acquire) == seen) _mm_pause();
         {
             std::unique_lock<std::mutex> lk(mu_);
@@ -168,25 +170,59 @@ void ExpertPool::worker() {
             if (quit_) return;
             job = job_;
             n = n_jobs_;
+            jg = jgen_;
         }
-        for (int64_t i; (i = next_.fetch_add(1)) < n;) (*job)(i);
-        busy_.fetch_sub(1);
+        if (old_barrier_) {
+            for (int64_t i; (i = next_.fetch_add(1)) < n;) (*job)(i);
+            busy_.fetch_sub(1);
+            continue;
+        }
+        // (job stays valid while this worker holds an unfinished claim: parallel() waits for done_ == n)
+        for (;;) {
+            uint64_t v = claim_.load(std::memory_order_acquire);
+            if ((uint32_t) (v >> 32) != jg || (int64_t) (uint32_t) v >= n) break;
+            if (!claim_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) continue;
+            (*job)((int64_t) (uint32_t) v);
+            done_.fetch_add(1, std::memory_order_release);
+        }
     }
 }
 
 void ExpertPool::parallel(int64_t n, const std::function<void(int64_t)>& job) {
 
+    if (old_barrier_) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_ = &job;
+            n_jobs_ = n;
+            next_ = 0;
+            busy_ = (int) workers_.size();
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (int64_t i; (i = next_.fetch_add(1)) < n;) job(i);
+        while (busy_.load() > 0) std::this_thread::yield();
+        return;
+    }
+    uint32_t jg;
     {
         std::lock_guard<std::mutex> lk(mu_);
         job_ = &job;
         n_jobs_ = n;
-        next_ = 0;
-        busy_ = (int) workers_.size();
+        jg = ++jgen_;
+        done_.store(0, std::memory_order_relaxed);
+        claim_.store((uint64_t) jg << 32, std::memory_order_release);
         ++gen_;
     }
     cv_.notify_all();
-    for (int64_t i; (i = next_.fetch_add(1)) < n;) job(i);
-    while (busy_.load() > 0) std::this_thread::yield();
+    for (;;) {
+        uint64_t v = claim_.load(std::memory_order_acquire);
+        if ((int64_t) (uint32_t) v >= n) break;
+        if (!claim_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) continue;
+        job((int64_t) (uint32_t) v);
+        done_.fetch_add(1, std::memory_order_release);
+    }
+    while (done_.load(std::memory_order_acquire) < n) _mm_pause();
 }
 
 void ExpertPool::ffn(const ExpertMat& gate, const ExpertMat& up, const ExpertMat& down, const float* x, const int* ids,

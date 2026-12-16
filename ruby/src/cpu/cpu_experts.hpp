@@ -74,6 +74,13 @@ private:
     int64_t n_jobs_ = 0;
     std::atomic<int64_t> next_{0};
     std::atomic<int> busy_{0};
+    // the claim counter, tagged: (job generation << 32) | next index. A worker claims an index only while the tag is
+    // its job's, so parallel() returns once every INDEX is done (done_ == n) without waiting for workers that never
+    // woke for the job: one descheduled worker no longer stalls the layer (RUBY_POOL_OLD=1: the old barrier)
+    std::atomic<uint64_t> claim_{0};
+    std::atomic<int64_t> done_{0};
+    uint32_t jgen_ = 0;
+    bool old_barrier_ = false;
 
     std::vector<uint8_t> xq_, hq_;   // Q8_K images of x and of each expert's SwiGLU output
     std::vector<float> g_, u_, h_;

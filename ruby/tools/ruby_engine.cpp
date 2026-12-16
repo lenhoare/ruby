@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
         mo.expert_profile = profile;
         mo.expert_gib = expert_gib;
         if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
-        std::vector<int32_t> toks;
+        std::vector<int32_t> toks, xtail;   // xtail: the file's tokens after --prompt-tokens (RUBY_XBENCH)
         if (!tokens_file.empty()) {
             std::ifstream f(tokens_file);
             std::string all((std::istreambuf_iterator<char>(f)), {});
@@ -122,6 +122,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "the prompt has %zu tokens, fewer than --prompt-tokens %d\n", toks.size(), prompt_tokens);
                 return 2;
             }
+            xtail.assign(toks.begin() + prompt_tokens, toks.begin() + std::min<size_t>(toks.size(), (size_t) prompt_tokens + 4096));
             toks.resize(prompt_tokens);
         }
         if (const char* w = std::getenv("RUBY_WRITE_IDS")) {   // the prompt's token ids, for --tokens-file
@@ -239,6 +240,38 @@ int main(int argc, char** argv) {
         auto t0 = clk::now();
         E.prefill(toks);
         const double t_pre = since(t0);
+        // RUBY_XBENCH=n1,n2,...[:reps]: after the prefill, time extends of n tokens (the file's next tokens), each from
+        // the same restored state (a snapshot of the session: the server's cached-turn case), then exit
+        if (const char* xb = std::getenv("RUBY_XBENCH")) {
+            std::string spec = xb;
+            int reps = 3;
+            if (auto c = spec.find(':'); c != std::string::npos) { reps = std::atoi(spec.c_str() + c + 1); spec.resize(c); }
+            ruby::Snapshot snap;
+            E.save(snap);
+            for (size_t at = 0; at < spec.size();) {
+                size_t c = spec.find(',', at);
+                if (c == std::string::npos) c = spec.size();
+                const int n = std::atoi(spec.substr(at, c - at).c_str());
+                at = c + 1;
+                if (n < 1 || n > (int) xtail.size()) continue;
+                std::vector<int32_t> x(xtail.begin(), xtail.begin() + n);
+                std::vector<double> ms;
+                for (int r = 0; r < reps; ++r) {
+                    E.load(snap);
+                    static const bool xprof = std::getenv("RUBY_XBENCH_PROF") != nullptr;   // nsys: the last rep
+                    if (xprof && r == reps - 1) cudaProfilerStart();
+                    const auto tx = clk::now();
+                    E.extend(x);
+                    cudaDeviceSynchronize();
+                    if (xprof && r == reps - 1) cudaProfilerStop();
+                    ms.push_back(since(tx) * 1000);
+                }
+                std::printf("xbench: %d tokens:", n);
+                for (double v : ms) std::printf(" %.1f", v);
+                std::printf(" ms\n");
+            }
+            return 0;
+        }
         std::vector<int> hist(W + 1, 0);
         int rounds = 0;
         t0 = clk::now();

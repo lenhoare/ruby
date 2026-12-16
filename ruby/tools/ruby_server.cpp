@@ -1304,8 +1304,12 @@ int main(int argc, char** argv) {
         mo.expert_profile = profile;
         mo.reserve_gib = reserve_gib;
         mo.ctx = cfg.ctx;
+        static const bool llog = std::getenv("RUBY_LOAD_LOG") != nullptr;
+        auto lmark = [&](const char* w) { if (llog) std::fprintf(stderr, "[load] %s at %.2f s\n", w, std::chrono::duration<double>(clk::now() - t_load).count()); };
         ruby::Model m(mo);
+        lmark("model");
         ruby::Tokenizer tk(model);
+        lmark("tokenizer");
         ruby::EngineOptions eo;
         eo.W = W;
         eo.max_ctx = cfg.ctx;
@@ -1316,7 +1320,9 @@ int main(int argc, char** argv) {
         eo.top_p = cfg.smp.top_p;
         eo.min_p = cfg.smp.min_p;
         ruby::Engine E(m, eo);
+        lmark("engine");
         Worker worker(E, tk, cfg);
+        lmark("worker");
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
         std::fprintf(stderr,
