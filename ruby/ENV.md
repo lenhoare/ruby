@@ -32,9 +32,10 @@ All are optional. Defaults are the tuned settings; the diagnostics print to stde
 | Variable | Default | Effect |
 |---|---|---|
 | `RUBY_WIDE=<rows>` | 510 | wide (layer-major) prefill chunk cap; `0` = off |
-| `RUBY_WIDE_MIN=<tokens>` | 48 | spans below this use the graph of W-token passes instead of wide |
-| `RUBY_WIDE_STAGE_MIN=<tokens>` | 128 | spans below this read missing experts from host memory instead of staging all of them |
+| `RUBY_WIDE_MIN=<tokens>` | 27 | spans below this use the graph of W-token passes instead of wide |
+| `RUBY_WIDE_STAGE_MIN=<tokens>` | 384 | spans below this read missing experts from host memory instead of staging all of them |
 | `RUBY_WIDE_STAGE=0` | on | never stage missing experts |
+| `RUBY_WIDE_FIRST=0` | on | cached extends: an eager first W-token pass before the wide chunks (the old path) |
 | `RUBY_WIDE_NB=1` / `2` | auto | force one / two expert staging buffers (auto: one when the second costs chunk rows) |
 | `RUBY_WIDE_MARGIN=<MiB>` | 128 | VRAM left free when sizing the wide chunk |
 | `RUBY_PF_GRAPH=0` | on | host-driven prefill passes instead of graphs |

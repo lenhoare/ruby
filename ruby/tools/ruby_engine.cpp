@@ -343,6 +343,10 @@ int main(int argc, char** argv) {
             std::string spec = xb;
             int reps = 3;
             if (auto c = spec.find(':'); c != std::string::npos) { reps = std::atoi(spec.c_str() + c + 1); spec.resize(c); }
+            // RUBY_XBENCH_GEN0=k: k eager rounds first (the extend then follows a decode round, as in a server turn)
+            if (const char* g0 = std::getenv("RUBY_XBENCH_GEN0"))
+                for (int r = 0; r < std::atoi(g0); ++r) E.round();
+            const int xpos0 = E.pos();
             ruby::Snapshot snap;
             E.save(snap);
             for (size_t at = 0; at < spec.size();) {
@@ -366,6 +370,23 @@ int main(int argc, char** argv) {
                 std::printf("xbench: %d tokens:", n);
                 for (double v : ms) std::printf(" %.1f", v);
                 std::printf(" ms\n");
+                if (logit_hash) {   // (A/B exactness) the extend's last row and 16 eager rounds after it, hashed
+                    E.load(snap);
+                    ehash.clear();
+                    E.extend(x);
+                    for (int r = 0; r < 16; ++r) E.round();
+                    uint64_t h = 1469598103934665603ull;
+                    int cnt = 0;
+                    const int last = E.pos() - 1;
+                    for (const auto& [q, v] : ehash)
+                        if (q >= xpos0 + n - 1) {
+                            h = (h ^ v) * 1099511628211ull;
+                            ++cnt;
+                            if (std::getenv("RUBY_XBENCH_POS")) std::printf("  pos %d %016llx\n", q, (unsigned long long) v);
+                        }
+                    std::printf("xbench: %d tokens: logit hash over %d positions: %016llx (pos %d)\n", n, cnt,
+                                (unsigned long long) h, last);
+                }
             }
             return 0;
         }

@@ -177,6 +177,9 @@ struct Engine::Impl {
         return qsa_on && L.idx_q.t && L.idx_k.t && hp.compress_ratio[il] > 0 && hp.idx_top_k > 0;
     }
     float *ple_hist = nullptr, *ple_log = nullptr;
+    int* d_wcommit = nullptr;   // a full window (Wn): the commit of a wide chunk after a layer's first (wide_cm)
+    int* wide_cm = nullptr;     // set in wide prefill: the commit pointer for this segment (d_commit or d_wcommit)
+    int* cm() const { return wide_cm ? wide_cm : d_commit; }
     int *d_commit, *d_pos, *d_p0, *d_a, *d_dpos, *d_gen, *d_toks, *d_win, *d_vpos, *d_mtok, *d_mpos, *d_am;
     float *h_win, *logits_win, *mtp_h, *h_sel, *h_prev, *h_cat;
     std::vector<const void**> d_etab;   // per layer [n_expert][3] device pointers (null = not resident)
@@ -483,14 +486,14 @@ struct Engine::Impl {
         float* cs = A.f((int64_t) R * cd);
         float* ov = A.f((int64_t) R * vd);   // the q/k norms and the gates are made inside
         if (G > 0) {
-            k::conv_chunk_silu(S_conv(il), convlog[il], d_commit, qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, G, st);
+            k::conv_chunk_silu(S_conv(il), convlog[il], cm(), qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, G, st);
             static const bool tcg = !std::getenv("RUBY_TC_GDN") || std::atoi(std::getenv("RUBY_TC_GDN")) != 0;
             if (tc && tcg && Dh == 128)   // wide prefill: the chunkwise form
-                k::gdn_chunked(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv, Hk,
+                k::gdn_chunked(S[il], logk[il], logd[il], logg[il], cm(), cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv, Hk,
                                Dh, R, G, hp.eps / Dh, 1.0f / std::sqrt((float) Dh),
                                A.raw(k::gdn_chunked_scratch(R, Hv, Hk, Dh)), st);
             else
-            k::gdn_chunk_fused(S[il], logk[il], logd[il], logg[il], d_commit, cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv,
+            k::gdn_chunk_fused(S[il], logk[il], logd[il], logg[il], cm(), cs, cd, kd, ba, f(L.dt_bias), f(L.a), ov, Hv,
                                Hk, Dh, R, G, hp.eps / Dh, 1.0f / std::sqrt((float) Dh), st);
         } else {
             k::conv_window_silu(S_conv(il), convlog[il], d_commit, qkvz, nq, f(L.conv1d), cs, cd, hp.ssm_conv, R, st);
@@ -852,6 +855,10 @@ struct Engine::Impl {
         const size_t fixed = al((size_t) mrows * hd * 4) * 4 + al((size_t) rmax * hd * 4) + al((size_t) rmax * 4) +
                              al((size_t) rmax * kx * 4) * hp.n_layer;
         ck(cudaMalloc(&wb.base, fixed + arena_bytes), "wide prefill buffers");
+        if (!d_wcommit) {
+            ck(cudaMalloc(&d_wcommit, 4), "wide commit");
+            ck(cudaMemcpy(d_wcommit, &Wn, 4, cudaMemcpyHostToDevice), "wide commit");
+        }
         wb.cap = arena_bytes;
         wb.rmax = rmax;
         char* p = wb.base;
@@ -1180,6 +1187,8 @@ struct Engine::Impl {
             }
             fresh();
             if (sg.kind == 0) {
+                // the pending commit belongs to each layer's first chunk; a later chunk follows full groups of G
+                wide_cm = off == 0 ? d_commit : d_wcommit;
                 int* const wide_pos = wide_posd + off;   // (a copy per chunk would queue behind the staging copies)
                 if (il == hp.ple_layer) {   // the chunk's PLE rows (host gather into the pinned buffer, free once synced),
                                             // in two halves of whole W groups (the PLE layer needs about twice the room)
@@ -1193,7 +1202,9 @@ struct Engine::Impl {
                         wide_ple_ms += std::chrono::duration<double, std::milli>(clk::now() - tp).count();
                         char* prows = (char*) A.raw((size_t) m * nh * ple_prb);
                         ck(cudaMemcpyAsync(prows, wide_ple_h, (size_t) m * nh * ple_prb, cudaMemcpyHostToDevice, st), "PLE rows");
+                        wide_cm = off == 0 && p0 == 0 ? d_commit : d_wcommit;
                         float* Xp = ple(il, X + (int64_t) p0 * hd, m, prows, G);
+                        wide_cm = off == 0 ? d_commit : d_wcommit;
                         ck(cudaMemcpyAsync(X + (int64_t) p0 * hd, Xp, (size_t) m * hd * 4, cudaMemcpyDeviceToDevice, st), "ple");
                         A.at = keep;
                         q81c.clear(); q8kc.clear(); q81b.clear(); tgc.clear(); q8kic.clear();
@@ -1236,6 +1247,7 @@ struct Engine::Impl {
                 if (!io_pipe) stage_end();
             }
         }
+        wide_cm = nullptr;
         join_io();   // (the MTP catch-up reads the host residual on st)
         // the prompt's routing is complete: the trunk is done with its slots, so the cache's seed copies (trunk slots
         // only) run on the copy stream under the MTP catch-up (the MTP layer's experts are its own)
@@ -1275,6 +1287,20 @@ struct Engine::Impl {
         if (std::getenv("RUBY_WIDE_LOG"))
             std::fprintf(stderr, "wide prefill: %d tokens from %d in %d chunks of %d (FFN groups of %d), %.2f s (PLE gather %.0f ms)\n",
                          span, pb, nch, R, Mg, std::chrono::duration<double>(clk::now() - t0).count(), wide_ple_ms);
+        if (std::getenv("RUBY_WIDE_LOG") && !wide_staged) {   // the routed experts read from host memory
+            long dist = 0, miss = 0;
+            std::vector<char> seen(hp.n_expert);
+            for (int il = 0; il < hp.n_layer; ++il) {
+                std::fill(seen.begin(), seen.end(), 0);
+                for (int q = 0; q < span * kx; ++q) seen[wide_ids_h[(size_t) il * span * kx + q]] = 1;
+                for (int e = 0; e < hp.n_expert; ++e)
+                    if (seen[e]) { ++dist; miss += policy->slot(il, e) < 0; }
+            }
+            const Layer& L0 = m.layers()[0];
+            const double eb = (double) (L0.gate_exps.t->nbytes + L0.up_exps.t->nbytes + L0.down_exps.t->nbytes) / hp.n_expert;
+            std::fprintf(stderr, "wide prefill: %ld distinct experts (%.1f a layer), %ld from host memory (%.0f MiB)\n", dist,
+                         dist / (double) hp.n_layer, miss, miss * eb / 1048576.0);
+        }
     }
     int hc_ne() const { return hp.n_embd; }
     // arena bytes a chunk row needs (measured: GDN ~290 KiB, attention ~260 + the QSA score row, the PLE layer run in
@@ -1390,7 +1416,7 @@ struct Engine::Impl {
         k::ple_gate_rows(kn, qn, val, gvb, ne, hc, R, st);
         k::rms_norm_rows(gvb, 0, f(L.ple_norm_conv), hc, nrm, 0, ne, R * hc, 1, hp.eps, 1.0f, st);
         float *cv = A.f((int64_t) R * hd), *cs = A.f((int64_t) R * hd), *out = A.f((int64_t) R * hd);
-        if (G > 0) k::dconv_chunk(ple_hist, ple_log, d_commit, nrm, f(L.ple_conv1d), cv, hd, hp.ple_conv, hp.ple_ngram, R, G, st);
+        if (G > 0) k::dconv_chunk(ple_hist, ple_log, cm(), nrm, f(L.ple_conv1d), cv, hd, hp.ple_conv, hp.ple_ngram, R, G, st);
         else k::dconv_window(ple_hist, ple_log, d_commit, nrm, f(L.ple_conv1d), cv, hd, hp.ple_conv, hp.ple_ngram, R, st);
         k::act(k::Act::Silu, cv, cs, (int64_t) R * hd, st);
         k::add(X, gvb, out, (int64_t) R * hd, (int64_t) R * hd, st);
@@ -2164,16 +2190,22 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     static const int wide_chunk = std::getenv("RUBY_WIDE") ? std::atoi(std::getenv("RUBY_WIDE")) : 510;
     int wch = wide_chunk / W * W;
     // below RUBY_WIDE_MIN span tokens the WHILE graph of W-token passes is quicker (no chunk setup, no seed, CPU
-    // experts for the misses instead of host reads)
-    static const int wide_min = std::getenv("RUBY_WIDE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_MIN")) : 48;
-    bool wide = wch >= W && c_last > 2 * W && (c_last - W >= wide_min || !E.pf_graph || on_logits || E.pf_head_all);
+    // experts for the misses instead of host reads; measured with the first pass folded in: 24 tokens 115 ms either
+    // way, 30 tokens 144 ms passes vs 120 wide, 47 tokens 226 vs 152)
+    static const int wide_min = std::getenv("RUBY_WIDE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_MIN")) : 27;
+    // a cached extend (passes already run: the small weights converted) needs no eager first pass: the chunks start at
+    // the span's first token (their recurrent kernels apply the pending commit as a pass would). RUBY_WIDE_FIRST=0: off
+    static const bool wide_first = !std::getenv("RUBY_WIDE_FIRST") || std::atoi(std::getenv("RUBY_WIDE_FIRST")) != 0;
+    const int wf = wide_first && p0 > 0 && !E.pass_seen.empty() ? 0 : W;   // the first chunk's offset
+    bool wide = wch >= W && c_last > 2 * W && (c_last - wf >= wide_min || !E.pf_graph || on_logits || E.pf_head_all);
     if (on_row) wide = false;   // (white-box probe dumps: every pass through verify, each position reported)
     std::vector<int> wctx;   // the tokens from position p0 - back (-1 before 0), for the PLE rows
     const int back = hp.ple_ngram - 1;
-    // a short span reads its few routed missing experts from host memory: staging them all costs ~0.3 s (measured:
-    // 20 tokens 103 vs 327 ms, 60 tokens 223 vs 371, 200 tokens 572 vs 454)
-    static const int stage_min = std::getenv("RUBY_WIDE_STAGE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_STAGE_MIN")) : 128;
-    const bool wstage = c_last - W >= stage_min;
+    // a short span reads its few routed missing experts from host memory instead of staging them all (measured,
+    // cached extends at 4k / 32k context, host reads vs staging: 200 tokens 356 vs 449 ms at 4k, 300 tokens 475 vs
+    // 545 at 4k and 600 vs 643 at 32k, 400 tokens 579 vs 624 at 4k but 766 vs 750 at 32k, where fewer are resident)
+    static const int stage_min = std::getenv("RUBY_WIDE_STAGE_MIN") ? std::atoi(std::getenv("RUBY_WIDE_STAGE_MIN")) : 384;
+    const bool wstage = c_last - wf >= stage_min;
     if (wide) {
         // the chunk from the free VRAM: the arena (~0.62 MiB a row measured at 510 rows: 0.75 taken), the row buffers,
         // the expert staging (two layers' missing experts), a margin left free (RUBY_WIDE_MARGIN MiB)
@@ -2198,7 +2230,7 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
             // of 132 rows instead of ~330 cost ~25%), or forced by RUBY_WIDE_NB
             static const int nb_env = std::getenv("RUBY_WIDE_NB") ? std::atoi(std::getenv("RUBY_WIDE_NB")) : 0;
             const double rows1 = ((double) fr - margin - stage / 2 - 32.0 * 1048576.0) / per_row;
-            const int span_rows = c_last - W;
+            const int span_rows = c_last - wf;
             if (wstage && (nb_env == 1 || (nb_env != 2 && (rows < 96 || (rows < wch && rows < span_rows && rows1 > 1.15 * rows))))) {
                 stage /= 2;
                 E.wst_nb = 1;
@@ -2206,7 +2238,7 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
             }
             if (rows < wch) wch = std::max(0, (int) rows) / W * W;
         }
-        const int span = c_last - W;   // the passes the chunks replace
+        const int span = c_last - wf;   // the passes the chunks replace
         if (wch < 8 * W) wide = false;
         else {
             const int nch = (span + wch - 1) / wch;
@@ -2232,7 +2264,7 @@ bool Engine::extend(const std::vector<int32_t>& prompt) {
     }
     for (int c0 = 0; c0 < n_in;) {
         if (*E.abort_h) { E.prefilling = false; return false; }
-        if (wide && c0 > 0 && c0 < c_last) {   // every pass up to the last, layer-major
+        if (wide && c0 >= wf && c0 < c_last) {   // every pass up to the last, layer-major
             mark("alloc+first");
             E.wide_tables(wstage);   // the residency now (the eager pass admits and swaps experts)
             mark("tables");
