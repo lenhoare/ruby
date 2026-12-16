@@ -447,6 +447,9 @@ int main(int argc, char** argv) {
                 uint64_t lh = 1469598103934665603ull;
                 for (const auto& [q, v] : ehash) { lh ^= v + (uint64_t) q; lh *= 1099511628211ull; }
                 std::printf("logit hash over %zu positions: %016llx\n", ehash.size(), (unsigned long long) lh);
+                if (std::getenv("RUBY_LOGIT_DUMP"))   // per position, with the token committed there
+                    for (const auto& [q, v] : ehash)
+                        std::printf("  lh %d %016llx tok %d\n", q, (unsigned long long) v, q + 1 < (int) toks.size() ? toks[q + 1] : (q + 1 - (int) toks.size() < (int) gen.size() ? gen[q + 1 - toks.size()] : -1));
             }
             size_t fr = 0, tot = 0;
             cudaMemGetInfo(&fr, &tot);

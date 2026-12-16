@@ -12,7 +12,8 @@ All are optional. Defaults are the tuned settings; the diagnostics print to stde
 | `RUBY_LOAD_LOG=1` (`=2`: synced) | ruby-server, engine | load phases: model, tokenizer, engine (buffers, register, policy, draft, pool) |
 | `RUBY_WIDE_LOG=1` | engine | per wide prefill: chunks, arena peak, staging, copied MiB, VRAM free, seed copies |
 | `RUBY_BOX_STATS=1` | ruby-engine | GPU spin time waiting for CPU plans / results (`--mode while`) |
-| `RUBY_LOGIT_HASH=1` | ruby-engine | hash of the verified logits (bit-exactness check; use with `RUBY_DEC_FAST=0`) |
+| `RUBY_LOGIT_HASH=1` | ruby-engine | hash of the verified logits (bit-exactness check; use with `RUBY_DEC_FAST=0`). Baseline (6000-token code prompt, n 150, eager): `1b5afb3960a2353a` (v0.1-v0.2: `6fb90ab9d0b5cfeb`, before the GDN commit-rounding fix) |
+| `RUBY_LOGIT_DUMP=1` | ruby-engine | with `RUBY_LOGIT_HASH`: each position's hash and committed token (find where two runs diverge) |
 | `RUBY_XBENCH=n1,n2,...[:reps]` | ruby-engine | after the prefill, times extends of n tokens from a restored snapshot (the server's cached-turn case), then exits |
 | `RUBY_XBENCH_PROF=1` | ruby-engine | with `RUBY_XBENCH`: `cudaProfilerStart/Stop` around the last rep (nsys `--capture-range=cudaProfilerApi`) |
 | `RUBY_CUPROF=N` | ruby-engine | profiler range over N eager rounds (from round 10) |

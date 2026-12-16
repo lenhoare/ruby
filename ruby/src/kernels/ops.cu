@@ -454,7 +454,7 @@ __global__ void __launch_bounds__(D) k_gdn_window_r(float* S, float* logk, float
             if (t < n) {
                 const float dec = sdec[t], delta = dl[t];
 #pragma unroll
-                for (int i = 0; i < D; ++i) Ml[i] = Ml[i] * dec + sk[t][i] * delta;
+                for (int i = 0; i < D; ++i) Ml[i] = __fmaf_rn(sk[t][i], delta, __fmul_rn(Ml[i], dec));   // (as the window's own update)
             }
         }
 #pragma unroll
@@ -538,7 +538,7 @@ __global__ void __launch_bounds__(D) k_gdn_window_f(float* S, float* logk, float
             if (t < n) {
                 const float dec = sdec[t], delta = dl[t];
 #pragma unroll
-                for (int i = 0; i < D; ++i) Ml[i] = Ml[i] * dec + sk[t][i] * delta;
+                for (int i = 0; i < D; ++i) Ml[i] = __fmaf_rn(sk[t][i], delta, __fmul_rn(Ml[i], dec));   // (as the window's own update)
             }
         }
 #pragma unroll
@@ -633,8 +633,8 @@ __global__ void __launch_bounds__(128 * P, 2) k_gdn_window_fs(float* S, float* l
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
                     const float4 k4 = ((const float4*) sk[t])[sub + P * q];
-                    Ml[q].x = Ml[q].x * dec + k4.x * delta; Ml[q].y = Ml[q].y * dec + k4.y * delta;
-                    Ml[q].z = Ml[q].z * dec + k4.z * delta; Ml[q].w = Ml[q].w * dec + k4.w * delta;
+                    Ml[q].x = __fmaf_rn(k4.x, delta, __fmul_rn(Ml[q].x, dec)); Ml[q].y = __fmaf_rn(k4.y, delta, __fmul_rn(Ml[q].y, dec));
+                    Ml[q].z = __fmaf_rn(k4.z, delta, __fmul_rn(Ml[q].z, dec)); Ml[q].w = __fmaf_rn(k4.w, delta, __fmul_rn(Ml[q].w, dec));
                 }
             }
         }
@@ -774,7 +774,7 @@ __global__ void __launch_bounds__(D) k_gdn_chunk(float* S, float* logk, float* l
             if (t < n) {
                 const float dec = sdec[t], delta = dl[t];
 #pragma unroll
-                for (int i = 0; i < D; ++i) Ml[i] = Ml[i] * dec + sk[t][i] * delta;
+                for (int i = 0; i < D; ++i) Ml[i] = __fmaf_rn(sk[t][i], delta, __fmul_rn(Ml[i], dec));   // (as the window's own update)
             }
         }
     }
@@ -792,7 +792,7 @@ __global__ void __launch_bounds__(D) k_gdn_chunk(float* S, float* logk, float* l
                 if (t < gn) {
                     const float dec = sdec[t], delta = dl[t];
 #pragma unroll
-                    for (int i = 0; i < D; ++i) Ml[i] = Ml[i] * dec + sk[t][i] * delta;
+                    for (int i = 0; i < D; ++i) Ml[i] = __fmaf_rn(sk[t][i], delta, __fmul_rn(Ml[i], dec));   // (as the window's own update)
                 }
             }
 #pragma unroll
@@ -2630,7 +2630,8 @@ __global__ void __launch_bounds__(kGD) k_gdnc_commit(float* S, const float* logk
     float* M = S + ((int64_t) h * D + j) * D + i;
     float m = *M;
     for (int t = 0; t < n; ++t)
-        m = m * logg[(int64_t) t * H + h] + logk[((int64_t) t * H + h) * D + i] * logd[((int64_t) t * H + h) * D + j];
+        m = __fmaf_rn(logk[((int64_t) t * H + h) * D + i], logd[((int64_t) t * H + h) * D + j],
+                      __fmul_rn(m, logg[(int64_t) t * H + h]));   // (as the window's own update)
     *M = m;
 }
 // per (chunk, value head): T, W, U and the masked decayed Q K^T

@@ -56,7 +56,7 @@ Asking for a field whose flag is off returns 400.
 | 64k | 148.9 | 147.8 (−0.7%) | 147.4 (−1.0%) | 146.0 (−1.9%) |
 
 Exactness and checks:
-- With the flags off, the logit hash is `6fb90ab9d0b5cfeb` and the lockstep run has 0 differing positions, both unchanged.
+- With the flags off, the logit hash was `6fb90ab9d0b5cfeb` (v0.1, unchanged by these flags) and the lockstep run has 0 differing positions. After v0.2 the GDN commit-rounding fix re-baselined the hash to `1b5afb3960a2353a` (see ENV.md).
 - `--signals-check`: largest errors were 1.3e-6 in logprob, 1.4e-5 in entropy and 0 in margin, with no top-5 mismatches, both greedy and sampled.
 - `--dump-check`: 198 prompt positions × 3 layers matched to within 4.7e-4 of each row's largest value.
 
