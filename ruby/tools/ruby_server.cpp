@@ -1,6 +1,8 @@
 // ruby-server (M4b): an OpenAI and Anthropic compatible HTTP server on the ruby engine.
 //
-//   GET  /health, /v1/health          {"status": "ok"}
+//   GET  /health, /v1/health          {"status": "ok", "host_mem": {"free_mb", "total_mb"}} (the machine's RAM)
+//   GET  /host/memory?top=N           the machine's RAM and the N programs using most (default 8):
+//                                     {"free_mb", "total_mb", "top": [{"name", "count", "ws_mb", "private_mb"}]}
 //   GET  /v1/models, /models          the model (any name is accepted in requests)
 //   GET  /props, /v1/props            llama.cpp-style properties (context size, ...) for llama.cpp's web UI
 //   POST /v1/chat/completions         OpenAI chat (stream / not; usage; reasoning_content; tools)
@@ -62,6 +64,7 @@
 #include "../src/chat.hpp"
 #include "../src/engine.hpp"
 #include "../src/model.hpp"
+#include "../src/platform.hpp"
 #include "../src/tokenizer.hpp"
 
 namespace {
@@ -1304,10 +1307,21 @@ public:
             res.status = 204;
         });
         auto health = [](const httplib::Request&, httplib::Response& res) {
-            res.set_content(R"({"status":"ok"})", "application/json");
+            const ruby::HostMem m = ruby::host_mem();
+            res.set_content(dump({{"status", "ok"}, {"host_mem", {{"free_mb", m.free_mb}, {"total_mb", m.total_mb}}}}),
+                            "application/json");
         };
         svr.Get("/health", health);
         svr.Get("/v1/health", health);
+        svr.Get("/host/memory", [](const httplib::Request& q, httplib::Response& res) {
+            int top = 8;
+            if (q.has_param("top")) top = std::clamp(std::atoi(q.get_param_value("top").c_str()), 0, 100);
+            const ruby::HostMem m = ruby::host_mem();
+            json procs = json::array();
+            for (const ruby::ProcMem& p : ruby::top_processes(top))
+                procs.push_back({{"name", p.name}, {"count", p.count}, {"ws_mb", p.ws_mb}, {"private_mb", p.private_mb}});
+            res.set_content(dump({{"free_mb", m.free_mb}, {"total_mb", m.total_mb}, {"top", procs}}), "application/json");
+        });
         auto models = [this](const httplib::Request&, httplib::Response& res) {
             json m = {{"id", cfg.alias}, {"object", "model"}, {"created", unix_now()}, {"owned_by", "ruby"},
                       {"type", "model"}, {"display_name", cfg.alias}, {"created_at", "2026-01-01T00:00:00Z"},
